@@ -1,0 +1,27 @@
+name: Daily Legal Sync
+
+on:
+  schedule:
+    - cron: "0 4 * * *" # Щодня о 06:00 за Києвом (зимовий час)
+  workflow_dispatch:    # Можна запускати вручну кнопкою в GitHub
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 python-dotenv supabase google-genai
+
+      - name: Run legal sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/sync_laws.py
