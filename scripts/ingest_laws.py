@@ -124,7 +124,10 @@ def parse_articles(html: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     container = soup.find(id="article") or soup.body or soup
     text = container.get_text("\n", strip=True)
-    pattern = re.compile(r"(?=^Стаття\s+(\d+(?:-\d+)?)\.)", re.MULTILINE)
+    pattern = re.compile(
+        r"(?=^Стаття\s+(\d+(?:-\d+)?)\.?[\s\n])",
+        re.MULTILINE | re.IGNORECASE,
+    )
     parts = pattern.split(text)
     articles = []
     for i in range(1, len(parts) - 1, 2):
@@ -133,7 +136,6 @@ def parse_articles(html: str) -> list[dict]:
         if len(art_text) < 20:
             continue
         articles.append({"article": art_num, "content": art_text})
-
     return articles
 
 
@@ -158,7 +160,7 @@ def get_existing_articles(edition_id: str) -> set[str]:
     return existing
 
 
-def make_batches(articles: list[dict], max_items: int = 12, max_chars: int = 18000) -> list[list[dict]]:
+def make_batches(articles: list[dict], max_items: int = 8, max_chars: int = 10000) -> list[list[dict]]:
     batches = []
     current = []
     current_chars = 0
@@ -177,7 +179,7 @@ def make_batches(articles: list[dict], max_items: int = 12, max_chars: int = 180
 
 def get_embeddings_batch(texts: list[str]) -> list[list[float]] | None:
     chunks = [t[:7000] for t in texts]
-    for attempt in range(4):
+    for attempt in range(1, 9):
         try:
             res = ai.models.embed_content(
                 model="gemini-embedding-001",
@@ -190,9 +192,15 @@ def get_embeddings_batch(texts: list[str]) -> list[list[float]] | None:
             if "PerDay" in err_str:
                 print("\n[!] Вичерпано ДОБОВИЙ ліміт Gemini Embedding API. Зупиняюсь, прогрес збережено.")
                 raise RuntimeError("DAILY_QUOTA_EXCEEDED")
-            wait_sec = 30 * (attempt + 1)
-            print(f"  Ліміт за хвилину / помилка (спроба {attempt + 1}). Чекаю {wait_sec} сек...")
-            time.sleep(wait_sec)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                m = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+)s", err_str)
+                wait_sec = int(m.group(1)) + 5 if m else (45 if attempt == 1 else 65)
+                print(f"  [429] Ліміт токенів/хв (спроба {attempt}/8). Чекаю {wait_sec} сек...")
+                time.sleep(wait_sec)
+            else:
+                wait_sec = 10 * attempt
+                print(f"  Помилка API (спроба {attempt}/8): {err_str[:160]}. Чекаю {wait_sec} сек...")
+                time.sleep(wait_sec)
     return None
 
 
@@ -246,7 +254,6 @@ def ingest_act(cfg: dict):
     )
     edition_id = ed_res.data[0]["id"]
 
-    # Пропускаємо тільки ті статті, які реально вже є в базі
     existing = get_existing_articles(edition_id)
     missing = [a for a in articles if a["article"] not in existing]
     print(f"Вже в базі: {len(existing)} | Залишилось довантажити: {len(missing)}")
@@ -255,7 +262,7 @@ def ingest_act(cfg: dict):
         print(f"[+] {cfg['short_code']} уже повністю завантажено!")
         return
 
-    batches = make_batches(missing, max_items=12, max_chars=18000)
+    batches = make_batches(missing, max_items=8, max_chars=10000)
     for b_idx, batch in enumerate(batches, 1):
         art_nums = f"{batch[0]['article']}–{batch[-1]['article']}"
         print(f"  [Батч {b_idx}/{len(batches)}] ст. {art_nums} ({len(batch)} шт.)...")
@@ -276,9 +283,17 @@ def ingest_act(cfg: dict):
             }
             for a, emb in zip(batch, embeddings)
         ]
-        supabase.table("legal_units").insert(rows_to_insert).execute()
+        for db_attempt in range(1, 5):
+            try:
+                supabase.table("legal_units").insert(rows_to_insert).execute()
+                break
+            except Exception as e:
+                print(f"    Помилка запису в Supabase (спроба {db_attempt}/4): {e}")
+                if db_attempt == 4:
+                    raise
+                time.sleep(5 * db_attempt)
         # Пауза, щоб не впиратися в 30 000 токенів/хв
-        time.sleep(15)
+        time.sleep(22)
 
     print(f"[+] Готово: {cfg['short_code']} довантажено в Supabase.")
 
