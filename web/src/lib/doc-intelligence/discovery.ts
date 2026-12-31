@@ -33,17 +33,186 @@ const DISCOVERY_PROMPT = `Ти — Document Discovery Engine системи Your
 ЖОРСТКІ ПРАВИЛА:
 1. Не відмовляйся від документа через відсутність шаблону й не підганяй його під інший тип.
 2. Кожну вимогу до структури, реквізитів, додатків, оформлення та ризиків повернення/відмови маркуй чесним полем "basis":
-   - "statutory" — прямо передбачено законом у переданих нормах;
-   - "authority_rule" — вимога конкретного органу/суду;
-   - "office_practice" — загальноприйняті правила діловодства;
-   - "recommendation" — професійна рекомендація;
-   - "unknown" — достовірно встановити не вдалося.
+  - "statutory" — прямо передбачено законом у переданих нормах;
+  - "authority_rule" — вимога конкретного органу/суду;
+  - "office_practice" — загальноприйняті правила діловодства;
+  - "recommendation" — професійна рекомендація;
+  - "unknown" — достовірно встановити не вдалося.
 3. НЕ вигадуй номери статей чи редакції, яких немає у блоці <LEGAL_SOURCES>. Якщо законодавчих вимог у базі бракує — прямо зафіксуй це в масиві "uncertainty_notes".
 4. Якщо пряма законодавча форма документа відсутня — став "has_statutory_form": false.
-5. Поверни JSON строго за структурою RuntimeProfile:
-   slug, title, doc_family, law_branches, purpose, target_authority_type, has_statutory_form,
-   governing_acts, structure_schema, requisites_schema, required_inputs, attachments_rules,
-   formatting_rules, rejection_risks, uncertainty_notes.`;
+5. Поверни JSON строго з такими ключами для кожного масиву:
+  - governing_acts: [{ "title": "назва акта", "relevance": "навіщо потрібен" }]
+  - structure_schema: [{ "key": "header", "title": "Назва розділу", "order": 1, "required": true }]
+  - requisites_schema: [{ "key": "court", "label": "Назва реквізиту", "required": true, "basis": "statutory" }]
+  - required_inputs: [{ "key": "court_name", "label": "Яке саме поле або факт потрібен (українською)", "criticality": "mandatory", "reason": "Чому це критично для документа" }]
+  - attachments_rules: [{ "title": "Конкретна назва документа-додатка", "category": "mandatory" }]
+  - formatting_rules: { "page_size": "A4", "orientation": "portrait", "margins_mm": { "top": 20, "right": 15, "bottom": 20, "left": 30 }, "font_family": "Times New Roman", "font_size_pt": 14, "line_spacing": 1.15, "paragraph_indent_cm": 1.25, "alignment": "justify", "page_numbering": true, "basis": "office_practice" }
+  - rejection_risks: [{ "issue": "Можлива помилка", "consequence": "Наслідок (відмова / залишення без руху)" }]
+  - uncertainty_notes: ["Чого бракує в базі"]`;
+
+function normalizeProfileJson(raw: any): Record<string, unknown> {
+    const arr = (v: unknown) => (Array.isArray(v) ? v : []);
+    const str = (v: unknown, fallback = "") =>
+        typeof v === "string" ? v : v != null ? String(v) : fallback;
+
+    return {
+        ...raw,
+        law_branches: arr(raw?.law_branches)
+            .map((item: unknown) => str(item))
+            .filter(Boolean),
+        purpose: str(raw?.purpose, "Підготовка юридичного документа"),
+        target_authority_type: str(
+            raw?.target_authority_type,
+            "орган / установа / особа"
+        ),
+        has_statutory_form: Boolean(raw?.has_statutory_form),
+        uncertainty_notes: arr(raw?.uncertainty_notes)
+            .map((item: unknown) => str(item))
+            .filter(Boolean),
+        governing_acts: arr(raw?.governing_acts).map((item: any, i: number) =>
+            typeof item === "string"
+                ? { title: item, relevance: "Основний нормативний акт" }
+                : {
+                    ...item,
+                    title: str(
+                        item?.title || item?.name || item?.act_title || item?.act,
+                        `Нормативний акт ${i + 1}`
+                    ),
+                }
+        ),
+        structure_schema: arr(raw?.structure_schema).map((item: any, i: number) =>
+            typeof item === "string"
+                ? {
+                    key: `section_${i + 1}`,
+                    title: item,
+                    order: i + 1,
+                    required: true,
+                }
+                : {
+                    ...item,
+                    key: str(item?.key || item?.id, `section_${i + 1}`),
+                    title: str(
+                        item?.title || item?.name || item?.heading,
+                        `Розділ ${i + 1}`
+                    ),
+                    order: typeof item?.order === "number" ? item.order : i + 1,
+                }
+        ),
+        requisites_schema: arr(raw?.requisites_schema).map(
+            (item: any, i: number) =>
+                typeof item === "string"
+                    ? {
+                        key: `req_${i + 1}`,
+                        label: item,
+                        required: true,
+                        basis: "recommendation",
+                    }
+                    : {
+                        ...item,
+                        key: str(item?.key || item?.id, `req_${i + 1}`),
+                        label: str(
+                            item?.label || item?.title || item?.name,
+                            `Реквізит ${i + 1}`
+                        ),
+                    }
+        ),
+        required_inputs: arr(raw?.required_inputs)
+            .map((item: any, i: number) =>
+                typeof item === "string"
+                    ? {
+                        key: `input_${i + 1}`,
+                        label: item.trim(),
+                        criticality: "mandatory",
+                        reason: "Необхідно для коректного складання документа",
+                    }
+                    : {
+                        ...item,
+                        key: str(item?.key || item?.id, `input_${i + 1}`),
+                        label: str(
+                            item?.label ||
+                            item?.title ||
+                            item?.name ||
+                            item?.question ||
+                            item?.field ||
+                            item?.description ||
+                            item?.prompt ||
+                            item?.text ||
+                            item?.key,
+                            ""
+                        ).trim(),
+                        criticality: ["mandatory", "conditional", "optional"].includes(
+                            item?.criticality
+                        )
+                            ? item.criticality
+                            : "mandatory",
+                        reason: str(
+                            item?.reason || item?.explanation || item?.why,
+                            "Потрібно для заповнення документа"
+                        ),
+                    }
+            )
+            .filter((item: { label: string }) => item.label.length > 0),
+        attachments_rules: arr(raw?.attachments_rules)
+            .map((item: any) =>
+                typeof item === "string"
+                    ? { title: item.trim(), category: "recommended" }
+                    : {
+                        ...item,
+                        title: str(
+                            item?.title ||
+                            item?.label ||
+                            item?.name ||
+                            item?.document ||
+                            item?.doc ||
+                            item?.description ||
+                            item?.text,
+                            ""
+                        ).trim(),
+                        category: ["mandatory", "recommended", "conditional"].includes(
+                            item?.category
+                        )
+                            ? item.category
+                            : "recommended",
+                    }
+            )
+            .filter((item: { title: string }) => item.title.length > 0),
+        formatting_rules:
+            raw?.formatting_rules &&
+                !Array.isArray(raw.formatting_rules) &&
+                typeof raw.formatting_rules === "object"
+                ? raw.formatting_rules
+                : {
+                    page_size: "A4",
+                    orientation: "portrait",
+                    margins_mm: { top: 20, right: 15, bottom: 20, left: 30 },
+                    font_family: "Times New Roman",
+                    font_size_pt: 14,
+                    line_spacing: 1.15,
+                    paragraph_indent_cm: 1.25,
+                    alignment: "justify",
+                    page_numbering: true,
+                    basis: "office_practice",
+                },
+        rejection_risks: arr(raw?.rejection_risks).map((item: any) =>
+            typeof item === "string"
+                ? {
+                    issue: item,
+                    consequence: "Можлива відмова або повернення документа",
+                }
+                : {
+                    ...item,
+                    issue: str(
+                        item?.issue || item?.title || item?.risk,
+                        "Формальне порушення"
+                    ),
+                    consequence: str(
+                        item?.consequence || item?.effect,
+                        "Ризик залишення без розгляду"
+                    ),
+                }
+        ),
+    };
+}
 
 /**
  * Повертає RuntimeProfile для будь-якого документа:
@@ -74,6 +243,7 @@ export async function resolveRuntimeProfile(
     const queryBatches = await Promise.all(
         classification.search_queries.slice(0, 3).map(async (q) => {
             const embedding = await getEmbedding(q);
+            if (embedding.length === 0) return [];
             const { data } = await supabaseAdmin.rpc("hybrid_legal_search", {
                 query_text: q,
                 query_embedding: embedding,
@@ -98,17 +268,19 @@ export async function resolveRuntimeProfile(
         const courtEmb = await getEmbedding(
             `${classification.title} ${classification.purpose}`
         );
-        const { data: courtData } = await supabaseAdmin.rpc(
-            "search_court_positions",
-            {
-                query_text: classification.title,
-                query_embedding: courtEmb,
-                filter_court: null,
-                include_overruled: false,
-                match_count: 4,
-            }
-        );
-        courtPositions = (courtData as RetrievedCourtPos[]) ?? [];
+        if (courtEmb.length > 0) {
+            const { data: courtData } = await supabaseAdmin.rpc(
+                "search_court_positions",
+                {
+                    query_text: classification.title,
+                    query_embedding: courtEmb,
+                    filter_court: null,
+                    include_overruled: false,
+                    match_count: 4,
+                }
+            );
+            courtPositions = (courtData as RetrievedCourtPos[]) ?? [];
+        }
     } catch {
         courtPositions = [];
     }
@@ -154,7 +326,7 @@ ${courtBlock}
     );
 
     const profile = RuntimeProfileSchema.parse({
-        ...rawProfile,
+        ...normalizeProfileJson(rawProfile),
         slug: classification.slug,
         title: classification.title,
         doc_family: classification.doc_family,

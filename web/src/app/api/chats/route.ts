@@ -49,3 +49,22 @@ export async function DELETE(req: Request) {
         return NextResponse.json({ error: message }, { status: 500 });
     }
 }
+export async function POST(req: Request) {
+    try {
+        const body = await req.json().catch(() => ({}));
+        const title = String(body.title ?? "Новий чат").trim().slice(0, 80);
+        const caseId = body.caseId || null;
+
+        const { data, error } = await supabaseAdmin
+            .from("chats")
+            .insert({ title, case_id: caseId })
+            .select("id, title, case_id, created_at")
+            .single();
+
+        if (error) throw error;
+        return NextResponse.json({ chat: data, chatId: data.id });
+    } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Помилка створення чату";
+        return NextResponse.json({ error: message }, { status: 500 });
+    }
+}

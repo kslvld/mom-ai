@@ -110,12 +110,17 @@ async function runWithModelCycle<T>(
 }
 
 export async function getEmbedding(text: string): Promise<number[]> {
-    const res = await ai.models.embedContent({
-        model: EMBED_MODEL,
-        contents: text.slice(0, 7000),
-        config: { outputDimensionality: 768 },
-    });
-    return res.embeddings?.[0]?.values ?? [];
+    try {
+        const res = await ai.models.embedContent({
+            model: EMBED_MODEL,
+            contents: text.slice(0, 7000),
+            config: { outputDimensionality: 768 },
+        });
+        return res.embeddings?.[0]?.values ?? [];
+    } catch (err) {
+        console.warn("[llm] Embedding недоступний (ліміт/429), повертаю порожній вектор");
+        return [];
+    }
 }
 
 export async function generateText(

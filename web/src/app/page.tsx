@@ -30,7 +30,6 @@ import {
   FileText,
   Download,
   Printer,
-  AlertTriangle,
 } from "lucide-react";
 
 type Citation = {
@@ -115,6 +114,18 @@ type ChatSummary = {
   case_id: string | null;
   title: string;
   updated_at: string;
+};
+
+type DraftSummary = {
+  id: string;
+  chat_id: string | null;
+  case_id?: string | null;
+  status: string;
+  updated_at: string;
+  runtime_profile?: {
+    title?: string;
+    slug?: string;
+  } | null;
 };
 
 type CaseRow = {
@@ -232,9 +243,10 @@ export default function YourEyePage() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // Режим створення документів
+  // Режим створення документів та історія чернеток
   const [docMode, setDocMode] = useState(false);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [docDrafts, setDocDrafts] = useState<DraftSummary[]>([]);
 
   // Аудіо-запис
   const [recording, setRecording] = useState(false);
@@ -280,6 +292,71 @@ export default function YourEyePage() {
     }
   };
 
+  const loadDocDrafts = async () => {
+    try {
+      const res = await fetch("/api/documents");
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.drafts)) {
+        setDocDrafts(data.drafts);
+      }
+    } catch {
+      // порожня таблиця
+    }
+  };
+
+  const openDocDraft = async (draftId: string) => {
+    setActiveTab("chat");
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/documents?draftId=${draftId}`);
+      const data = await res.json();
+      if (!res.ok || !data.draft) return;
+
+      const draft = data.draft;
+      const profile = draft.runtime_profile ?? {};
+      const openQs = Array.isArray(draft.open_questions)
+        ? draft.open_questions
+        : [];
+      const isReady =
+        draft.status === "ready" || draft.status === "needs_lawyer_input";
+
+      setCurrentChatId(draft.chat_id ?? null);
+      setActiveCaseId(draft.case_id ?? null);
+      const linkedCase = cases.find((c) => c.id === draft.case_id);
+      setActiveCaseTitle(linkedCase?.title ?? null);
+      setDocMode(true);
+      setActiveDraftId(isReady ? null : draft.id);
+
+      const text = isReady
+        ? `Відновлено документ: **${profile.title || "Юридичний документ"}**. Натисни кнопку нижче, щоб завантажити .docx.`
+        : `Чернетка: **${profile.title || "Юридичний документ"}**.\n\nЗалишилось уточнити:\n${openQs
+          .map(
+            (q: { question?: string; reason?: string }, i: number) =>
+              `${i + 1}. **${q.question ?? "Поле"}**${q.reason ? ` — ${q.reason}` : ""}`
+          )
+          .join("\n")}`;
+
+      setMessages([
+        {
+          id: draft.id,
+          role: "assistant",
+          content: text,
+          docResult: {
+            draftId: draft.id,
+            status: draft.status,
+            fromCache: true,
+            profileTitle: profile.title || "Документ",
+            profileSlug: profile.slug || "document",
+            attachmentPlan: draft.attachments_plan ?? undefined,
+            contradictions: draft.contradictions ?? [],
+          },
+        },
+      ]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const loadCases = async () => {
     try {
       const res = await fetch("/api/cases");
@@ -322,6 +399,7 @@ export default function YourEyePage() {
 
   useEffect(() => {
     loadChats();
+    loadDocDrafts();
     loadCases();
     loadCalendar();
     loadNews();
@@ -529,6 +607,7 @@ export default function YourEyePage() {
           },
         ]);
         loadChats();
+        loadDocDrafts();
         return;
       }
 
@@ -769,6 +848,33 @@ export default function YourEyePage() {
                 </div>
               ))
             )}
+
+            <p className="px-3 mt-5 mb-2 text-xs font-medium text-gray-500 uppercase tracking-wider">
+              Документи
+            </p>
+            {docDrafts.length === 0 ? (
+              <p className="px-3 text-xs text-gray-500">
+                Поки немає створених документів
+              </p>
+            ) : (
+              docDrafts.map((d) => (
+                <div
+                  key={d.id}
+                  onClick={() => openDocDraft(d.id)}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer transition ${activeDraftId === d.id
+                      ? "bg-blue-600/20 text-blue-200"
+                      : "text-gray-300 hover:bg-white/5"
+                    }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileText className="w-3.5 h-3.5 shrink-0 text-blue-400" />
+                    <span className="truncate">
+                      {d.runtime_profile?.title || "Чернетка документа"}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           <div className="pt-3 mt-2 border-t border-white/10 px-2 text-xs text-gray-500">
@@ -1004,129 +1110,52 @@ export default function YourEyePage() {
                       </div>
                     )}
 
-                    {m.docResult && (
-                      <div className="mt-4 p-4 rounded-2xl bg-[#1e1f20] border border-blue-500/30 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="text-sm font-semibold text-white">
-                              {m.docResult.profileTitle}
-                            </div>
-                            <div className="text-xs text-gray-400">
-                              {m.docResult.fromCache
-                                ? "Профіль із бібліотеки"
-                                : "Автономне дослідження (Zero-Shot)"}{" "}
-                              •{" "}
-                              {m.docResult.status === "ready"
-                                ? "Перевірено"
-                                : m.docResult.status === "gathering_info"
-                                  ? "Очікує уточнень"
-                                  : "Потребує уваги адвоката"}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap gap-2">
-                            {m.docResult.docxBase64 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  downloadDocxFromBase64(
-                                    m.docResult!.docxBase64!,
-                                    `${m.docResult!.profileSlug || "document"}.docx`
-                                  )
-                                }
+                    {m.docResult &&
+                      (m.docResult.docxBase64 ||
+                        m.docResult.printHtml ||
+                        m.docResult.status === "ready" ||
+                        m.docResult.status === "needs_lawyer_input") && (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {m.docResult.docxBase64 ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadDocxFromBase64(
+                                  m.docResult!.docxBase64!,
+                                  `${m.docResult!.profileSlug || "document"}.docx`
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Завантажити .docx</span>
+                            </button>
+                          ) : (
+                            (m.docResult.status === "ready" ||
+                              m.docResult.status === "needs_lawyer_input") && (
+                              <a
+                                href={`/api/documents?draftId=${m.docResult.draftId}&format=docx`}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
                               >
                                 <Download className="w-3.5 h-3.5" />
                                 <span>Завантажити .docx</span>
-                              </button>
-                            )}
-                            {m.docResult.printHtml && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openPrintPdf(m.docResult!.printHtml!)
-                                }
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition"
-                              >
-                                <Printer className="w-3.5 h-3.5" />
-                                <span>PDF / Друк</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {m.docResult.attachmentPlan && (
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-white/10 text-xs">
-                            {[
-                              {
-                                label: "Необхідні додатки",
-                                items: m.docResult.attachmentPlan.mandatory,
-                              },
-                              {
-                                label: "Докази, які варто долучити",
-                                items: m.docResult.attachmentPlan.recommended,
-                              },
-                              {
-                                label: "Відсутні документи",
-                                items: m.docResult.attachmentPlan.missing,
-                              },
-                              {
-                                label: "Умовні додатки",
-                                items: m.docResult.attachmentPlan.conditional,
-                              },
-                            ].map(
-                              (bucket) =>
-                                bucket.items.length > 0 && (
-                                  <div
-                                    key={bucket.label}
-                                    className="p-2.5 rounded-lg bg-[#131314] border border-white/5"
-                                  >
-                                    <div className="font-semibold text-blue-300 mb-1">
-                                      {bucket.label}:
-                                    </div>
-                                    <ul className="list-disc pl-4 space-y-0.5 text-gray-300">
-                                      {bucket.items.map((item, idx) => (
-                                        <li key={idx}>
-                                          {item.title}
-                                          {item.existing_file_name && (
-                                            <span className="text-emerald-400">
-                                              {" "}
-                                              (є: {item.existing_file_name})
-                                            </span>
-                                          )}
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                )
-                            )}
-                          </div>
-                        )}
-
-                        {m.docResult.needsLawyerAttention &&
-                          m.docResult.needsLawyerAttention.length > 0 && (
-                            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs space-y-1">
-                              <div className="flex items-center gap-1.5 font-semibold text-amber-300">
-                                <AlertTriangle className="w-3.5 h-3.5" />
-                                <span>
-                                  Потребує перевірки / рішення адвоката (
-                                  {m.docResult.needsLawyerAttention.length}):
-                                </span>
-                              </div>
-                              <ul className="list-disc pl-4 space-y-0.5 text-amber-100/90">
-                                {m.docResult.needsLawyerAttention.map(
-                                  (f, idx) => (
-                                    <li key={idx}>
-                                      {f.before ? `"${f.before}" — ` : ""}
-                                      {f.reason}
-                                    </li>
-                                  )
-                                )}
-                              </ul>
-                            </div>
+                              </a>
+                            )
                           )}
-                      </div>
-                    )}
+                          {m.docResult.printHtml && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openPrintPdf(m.docResult!.printHtml!)
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>PDF / Друк</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                   </div>
                 ))}
 

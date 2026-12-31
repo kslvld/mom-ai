@@ -8,11 +8,10 @@ import type {
     RuntimeProfile,
 } from "@/lib/doc-intelligence/types";
 
-export const runtime = "nodejs";
-
 /**
- * GET /api/documents?draftId=...&format=docx
- * Або GET /api/documents?chatId=...
+ * GET /api/documents                  → список останніх 30 чернеток
+ * GET /api/documents?chatId=...       → чернетки конкретного чату
+ * GET /api/documents?draftId=...      → повна чернетка (або ?format=docx)
  */
 export async function GET(req: NextRequest) {
     try {
@@ -67,23 +66,22 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({ draft, auditLogs: auditLogs ?? [] });
         }
 
-        if (chatId) {
-            const { data: drafts, error } = await supabaseAdmin
-                .from("document_drafts")
-                .select("id, case_id, profile_id, status, updated_at, runtime_profile")
-                .eq("chat_id", chatId)
-                .order("updated_at", { ascending: false });
+        let query = supabaseAdmin
+            .from("document_drafts")
+            .select("id, chat_id, case_id, profile_id, status, updated_at, runtime_profile")
+            .order("updated_at", { ascending: false })
+            .limit(30);
 
-            if (error) {
-                return NextResponse.json({ error: error.message }, { status: 500 });
-            }
-            return NextResponse.json({ drafts: drafts ?? [] });
+        if (chatId) {
+            query = query.eq("chat_id", chatId);
         }
 
-        return NextResponse.json(
-            { error: "Передайте draftId або chatId." },
-            { status: 400 }
-        );
+        const { data: drafts, error } = await query;
+
+        if (error) {
+            return NextResponse.json({ error: error.message }, { status: 500 });
+        }
+        return NextResponse.json({ drafts: drafts ?? [] });
     } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Невідома помилка";
         return NextResponse.json({ error: message }, { status: 500 });
