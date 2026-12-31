@@ -6,6 +6,7 @@ import {
     buildOpenQuestions,
     hasMissingMandatoryInputs,
     parseLawyerAnswers,
+    extractInitialFacts,
 } from "./interview";
 import { buildAttachmentPlan } from "./attachments";
 import { generateDocumentContent } from "./generator";
@@ -103,14 +104,33 @@ export async function runDocumentOrchestrator(
         );
         knownData = parsed.updatedKnown;
         openQuestions = parsed.stillOpen;
+
     } else {
-        // 2. Новий запит: класифікація -> автономне дослідження (Zero-Shot або свіжий кеш)
+        // 2. Новий запит: класифікація та дослідження вимог документа
         const classification = await classifyDocumentRequest(userMessage);
-        const resolved = await resolveRuntimeProfile(classification, targetDate);
+
+        const resolved = await resolveRuntimeProfile(
+            classification,
+            targetDate
+        );
+
         profile = resolved.profile;
         profileId = resolved.profileId;
         fromCache = resolved.fromCache;
 
+        // 3. Витягуємо факти безпосередньо з першого повідомлення адвоката
+        const initialFacts = await extractInitialFacts(
+            userMessage,
+            profile
+        );
+
+        // Зберігаємо отримані факти в загальному контексті документа
+        knownData = {
+            ...knownData,
+            ...initialFacts,
+        };
+
+        // Створюємо чернетку вже з витягнутими фактами
         const { data: createdDraft, error } = await supabaseAdmin
             .from("document_drafts")
             .insert({
@@ -118,16 +138,22 @@ export async function runDocumentOrchestrator(
                 case_id: caseId,
                 profile_id: profileId,
                 runtime_profile: profile,
+                known_data: knownData,
+                open_questions: [],
                 status: caseId ? "analyzing_case" : "gathering_info",
             })
             .select("id")
             .single();
 
         if (error || !createdDraft) {
-            throw new Error(`Помилка створення чернетки: ${error?.message}`);
+            throw new Error(
+                `Помилка створення чернетки: ${error?.message}`
+            );
         }
+
         draftId = createdDraft.id as string;
     }
+
 
     // 3. Якщо прив'язана справа — спершу досліджуємо її матеріали перед питаннями адвокату
     let availableFiles: Array<{

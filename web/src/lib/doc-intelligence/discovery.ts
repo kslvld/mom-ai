@@ -27,6 +27,15 @@ type RetrievedCourtPos = {
     ratio_decidendi: string;
 };
 
+const VALID_BASES = [
+    "statutory",
+    "authority_rule",
+    "office_practice",
+    "recommendation",
+    "lawyer_template",
+    "unknown",
+] as const;
+
 const DISCOVERY_PROMPT = `Ти — Document Discovery Engine системи Your Eye (право України).
 Твоє завдання — скласти оперативний RuntimeProfile для БУДЬ-ЯКОГО юридичного документа, навіть якщо його ще немає в бібліотеці.
 
@@ -42,18 +51,29 @@ const DISCOVERY_PROMPT = `Ти — Document Discovery Engine системи Your
 4. Якщо пряма законодавча форма документа відсутня — став "has_statutory_form": false.
 5. Поверни JSON строго з такими ключами для кожного масиву:
   - governing_acts: [{ "title": "назва акта", "relevance": "навіщо потрібен" }]
-  - structure_schema: [{ "key": "header", "title": "Назва розділу", "order": 1, "required": true }]
+  - structure_schema: [{ "key": "header", "title": "Назва розділу", "order": 1, "required": true, "basis": "office_practice" }]
   - requisites_schema: [{ "key": "court", "label": "Назва реквізиту", "required": true, "basis": "statutory" }]
   - required_inputs: [{ "key": "court_name", "label": "Яке саме поле або факт потрібен (українською)", "criticality": "mandatory", "reason": "Чому це критично для документа" }]
-  - attachments_rules: [{ "title": "Конкретна назва документа-додатка", "category": "mandatory" }]
+  - attachments_rules: [{ "title": "Конкретна назва документа-додатка", "category": "mandatory", "basis": "statutory" }]
   - formatting_rules: { "page_size": "A4", "orientation": "portrait", "margins_mm": { "top": 20, "right": 15, "bottom": 20, "left": 30 }, "font_family": "Times New Roman", "font_size_pt": 14, "line_spacing": 1.15, "paragraph_indent_cm": 1.25, "alignment": "justify", "page_numbering": true, "basis": "office_practice" }
-  - rejection_risks: [{ "issue": "Можлива помилка", "consequence": "Наслідок (відмова / залишення без руху)" }]
+  - rejection_risks: [{ "issue": "Можлива помилка", "consequence": "Наслідок (відмова / залишення без руху)", "basis": "recommendation" }]
   - uncertainty_notes: ["Чого бракує в базі"]`;
 
 function normalizeProfileJson(raw: any): Record<string, unknown> {
     const arr = (v: unknown) => (Array.isArray(v) ? v : []);
     const str = (v: unknown, fallback = "") =>
         typeof v === "string" ? v : v != null ? String(v) : fallback;
+    const basis = (v: unknown, fallback = "recommendation") =>
+        typeof v === "string" && (VALID_BASES as readonly string[]).includes(v)
+            ? v
+            : fallback;
+
+    const rawFormatting =
+        raw?.formatting_rules &&
+            !Array.isArray(raw.formatting_rules) &&
+            typeof raw.formatting_rules === "object"
+            ? raw.formatting_rules
+            : {};
 
     return {
         ...raw,
@@ -87,6 +107,7 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                     title: item,
                     order: i + 1,
                     required: true,
+                    basis: "office_practice",
                 }
                 : {
                     ...item,
@@ -96,25 +117,30 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                         `Розділ ${i + 1}`
                     ),
                     order: typeof item?.order === "number" ? item.order : i + 1,
+                    required:
+                        typeof item?.required === "boolean" ? item.required : true,
+                    basis: basis(item?.basis, "office_practice"),
                 }
         ),
-        requisites_schema: arr(raw?.requisites_schema).map(
-            (item: any, i: number) =>
-                typeof item === "string"
-                    ? {
-                        key: `req_${i + 1}`,
-                        label: item,
-                        required: true,
-                        basis: "recommendation",
-                    }
-                    : {
-                        ...item,
-                        key: str(item?.key || item?.id, `req_${i + 1}`),
-                        label: str(
-                            item?.label || item?.title || item?.name,
-                            `Реквізит ${i + 1}`
-                        ),
-                    }
+        requisites_schema: arr(raw?.requisites_schema).map((item: any, i: number) =>
+            typeof item === "string"
+                ? {
+                    key: `req_${i + 1}`,
+                    label: item,
+                    required: true,
+                    basis: "recommendation",
+                }
+                : {
+                    ...item,
+                    key: str(item?.key || item?.id, `req_${i + 1}`),
+                    label: str(
+                        item?.label || item?.title || item?.name,
+                        `Реквізит ${i + 1}`
+                    ),
+                    required:
+                        typeof item?.required === "boolean" ? item.required : true,
+                    basis: basis(item?.basis, "recommendation"),
+                }
         ),
         required_inputs: arr(raw?.required_inputs)
             .map((item: any, i: number) =>
@@ -155,7 +181,11 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
         attachments_rules: arr(raw?.attachments_rules)
             .map((item: any) =>
                 typeof item === "string"
-                    ? { title: item.trim(), category: "recommended" }
+                    ? {
+                        title: item.trim(),
+                        category: "recommended",
+                        basis: "recommendation",
+                    }
                     : {
                         ...item,
                         title: str(
@@ -173,31 +203,48 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                         )
                             ? item.category
                             : "recommended",
+                        basis: basis(item?.basis, "recommendation"),
                     }
             )
             .filter((item: { title: string }) => item.title.length > 0),
-        formatting_rules:
-            raw?.formatting_rules &&
-                !Array.isArray(raw.formatting_rules) &&
-                typeof raw.formatting_rules === "object"
-                ? raw.formatting_rules
-                : {
-                    page_size: "A4",
-                    orientation: "portrait",
-                    margins_mm: { top: 20, right: 15, bottom: 20, left: 30 },
-                    font_family: "Times New Roman",
-                    font_size_pt: 14,
-                    line_spacing: 1.15,
-                    paragraph_indent_cm: 1.25,
-                    alignment: "justify",
-                    page_numbering: true,
-                    basis: "office_practice",
-                },
+        formatting_rules: {
+            page_size: str(rawFormatting.page_size, "A4"),
+            orientation:
+                rawFormatting.orientation === "landscape" ? "landscape" : "portrait",
+            margins_mm:
+                rawFormatting.margins_mm && typeof rawFormatting.margins_mm === "object"
+                    ? rawFormatting.margins_mm
+                    : { top: 20, right: 15, bottom: 20, left: 30 },
+            font_family: str(rawFormatting.font_family, "Times New Roman"),
+            font_size_pt:
+                typeof rawFormatting.font_size_pt === "number"
+                    ? rawFormatting.font_size_pt
+                    : 14,
+            line_spacing:
+                typeof rawFormatting.line_spacing === "number"
+                    ? rawFormatting.line_spacing
+                    : 1.15,
+            paragraph_indent_cm:
+                typeof rawFormatting.paragraph_indent_cm === "number"
+                    ? rawFormatting.paragraph_indent_cm
+                    : 1.25,
+            alignment: ["left", "center", "right", "justify"].includes(
+                rawFormatting.alignment
+            )
+                ? rawFormatting.alignment
+                : "justify",
+            page_numbering:
+                typeof rawFormatting.page_numbering === "boolean"
+                    ? rawFormatting.page_numbering
+                    : true,
+            basis: basis(rawFormatting.basis, "office_practice"),
+        },
         rejection_risks: arr(raw?.rejection_risks).map((item: any) =>
             typeof item === "string"
                 ? {
                     issue: item,
                     consequence: "Можлива відмова або повернення документа",
+                    basis: "recommendation",
                 }
                 : {
                     ...item,
@@ -209,6 +256,7 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                         item?.consequence || item?.effect,
                         "Ризик залишення без розгляду"
                     ),
+                    basis: basis(item?.basis, "recommendation"),
                 }
         ),
     };

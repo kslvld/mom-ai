@@ -188,7 +188,7 @@ ${contextBlock}
     const foundContradictions: ContradictionItem[] = Array.isArray(
         raw.contradictions
     )
-        ? raw.contradictions
+        ? [...raw.contradictions]
         : [];
 
     // Додаємо вже зафіксовані в БД суперечності справи, якщо вони є
