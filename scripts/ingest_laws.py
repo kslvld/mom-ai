@@ -117,6 +117,30 @@ ACTS = [
         "url": "https://zakon.rada.gov.ua/laws/show/3543-12",
         "valid_from": "2026-01-01",
     },
+    {
+     "file": "kasu.html",
+     "nreg": "2747-15",
+     "short_code": "KASU",
+     "title": "Кодекс адміністративного судочинства України",
+     "doc_type": "CODE",
+     "hierarchy_level": 3,
+     "category": "general",
+     "authority": "Верховна Рада України",
+     "url": "https://zakon.rada.gov.ua/laws/show/2747-15",
+     "valid_from": "2026-01-01",
+    },
+    {
+     "file": "kku.html",
+     "nreg": "2341-14",
+     "short_code": "KKU",
+     "title": "Кримінальний кодекс України",
+     "doc_type": "CODE",
+     "hierarchy_level": 3,
+     "category": "criminal",
+     "authority": "Верховна Рада України",
+     "url": "https://zakon.rada.gov.ua/laws/show/2341-14",
+     "valid_from": "2026-01-01",
+    },
 ]
 
 
