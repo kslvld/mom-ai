@@ -261,7 +261,6 @@ export default function YourEyePage() {
   const [caseTimeline, setCaseTimeline] = useState<TimelineRow[]>([]);
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseCategory, setNewCaseCategory] = useState("criminal");
-  const [newCaseDate, setNewCaseDate] = useState("");
   const [uploadProgress, setUploadProgress] = useState<{
     done: number;
     total: number;
@@ -666,13 +665,11 @@ export default function YourEyePage() {
       body: JSON.stringify({
         title: newCaseTitle.trim(),
         category: newCaseCategory,
-        incident_date: newCaseDate || null,
       }),
     });
     const data = await res.json();
     if (res.ok && data.case) {
       setNewCaseTitle("");
-      setNewCaseDate("");
       await loadCases();
       await loadCaseDetails(data.case.id);
     }
@@ -699,6 +696,25 @@ export default function YourEyePage() {
     setUploadProgress(null);
     e.target.value = "";
     await loadCaseDetails(selectedCase.id);
+  };
+
+  const deleteCaseFile = async (fileId: string) => {
+    if (!selectedCase) return;
+    const ok = confirm(
+      "Видалити цей документ зі справи? Його фрагменти та події хронології також будуть видалені."
+    );
+    if (!ok) return;
+
+    const res = await fetch(
+      `/api/cases/upload?fileId=${encodeURIComponent(fileId)}`,
+      { method: "DELETE" }
+    );
+    if (res.ok) {
+      await loadCaseDetails(selectedCase.id);
+    } else {
+      const data = await res.json().catch(() => ({}));
+      alert(data.error || "Не вдалося видалити документ");
+    }
   };
 
   const addCalendarEvent = async (e: React.FormEvent) => {
@@ -786,8 +802,8 @@ export default function YourEyePage() {
                 loadCalendar();
               }}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition ${activeTab === "calendar"
-                  ? "bg-white/10 text-white"
-                  : "text-gray-300 hover:bg-white/5"
+                ? "bg-white/10 text-white"
+                : "text-gray-300 hover:bg-white/5"
                 }`}
             >
               <Calendar className="w-4 h-4" />
@@ -800,8 +816,8 @@ export default function YourEyePage() {
                 loadNews();
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition ${activeTab === "news"
-                  ? "bg-white/10 text-white"
-                  : "text-gray-300 hover:bg-white/5"
+                ? "bg-white/10 text-white"
+                : "text-gray-300 hover:bg-white/5"
                 }`}
             >
               <span className="flex items-center gap-2.5">
@@ -830,8 +846,8 @@ export default function YourEyePage() {
                   key={c.id}
                   onClick={() => openChat(c)}
                   className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer transition ${currentChatId === c.id && activeTab === "chat"
-                      ? "bg-white/10 text-white"
-                      : "text-gray-300 hover:bg-white/5"
+                    ? "bg-white/10 text-white"
+                    : "text-gray-300 hover:bg-white/5"
                     }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -862,8 +878,8 @@ export default function YourEyePage() {
                   key={d.id}
                   onClick={() => openDocDraft(d.id)}
                   className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer transition ${activeDraftId === d.id
-                      ? "bg-blue-600/20 text-blue-200"
-                      : "text-gray-300 hover:bg-white/5"
+                    ? "bg-blue-600/20 text-blue-200"
+                    : "text-gray-300 hover:bg-white/5"
                     }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -940,8 +956,8 @@ export default function YourEyePage() {
                   <div
                     key={m.id}
                     className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${m.role === "user"
-                        ? "bg-[#2a2b2e] text-white max-w-[85%] ml-auto"
-                        : "bg-transparent text-[#e3e3e3] w-full max-w-full px-0"
+                      ? "bg-[#2a2b2e] text-white max-w-[85%] ml-auto"
+                      : "bg-transparent text-[#e3e3e3] w-full max-w-full px-0"
                       }`}
                   >
                     {m.toolTrace && m.toolTrace.length > 0 && (
@@ -1274,8 +1290,8 @@ export default function YourEyePage() {
                           : "Записати голос (Groq Whisper)"
                       }
                       className={`p-2 rounded-full transition ${recording
-                          ? "bg-red-500/20 text-red-400 animate-pulse"
-                          : "hover:bg-white/10 hover:text-white"
+                        ? "bg-red-500/20 text-red-400 animate-pulse"
+                        : "hover:bg-white/10 hover:text-white"
                         }`}
                     >
                       {transcribing ? (
@@ -1294,8 +1310,8 @@ export default function YourEyePage() {
                       }}
                       title="Увімкнути універсальний режим створення юридичного документа"
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium transition ${docMode
-                          ? "bg-blue-600 text-white"
-                          : "hover:bg-white/10 text-gray-300"
+                        ? "bg-blue-600 text-white"
+                        : "hover:bg-white/10 text-gray-300"
                         }`}
                     >
                       <FileText className="w-3.5 h-3.5" />
@@ -1348,12 +1364,6 @@ export default function YourEyePage() {
                     <option value="military">Військове право</option>
                     <option value="general">Інше / змішане</option>
                   </select>
-                  <input
-                    type="date"
-                    value={newCaseDate}
-                    onChange={(e) => setNewCaseDate(e.target.value)}
-                    className="w-full bg-[#131314] border border-white/10 rounded-lg px-3 py-2 text-sm text-white outline-none"
-                  />
                   <button
                     type="submit"
                     className="w-full bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium py-2 rounded-lg transition"
@@ -1368,8 +1378,8 @@ export default function YourEyePage() {
                       key={c.id}
                       onClick={() => loadCaseDetails(c.id)}
                       className={`p-3 rounded-xl border cursor-pointer transition ${selectedCase?.id === c.id
-                          ? "bg-blue-600/15 border-blue-500/40"
-                          : "bg-[#1e1f20] border-white/10 hover:bg-white/5"
+                        ? "bg-blue-600/15 border-blue-500/40"
+                        : "bg-[#1e1f20] border-white/10 hover:bg-white/5"
                         }`}
                     >
                       <div className="flex items-center gap-2 text-sm font-medium text-white">
@@ -1457,14 +1467,24 @@ export default function YourEyePage() {
                               key={f.id}
                               className="p-3 rounded-xl bg-[#131314] border border-white/5"
                             >
-                              <div className="flex items-center gap-2 text-sm font-medium text-white">
-                                <FileText className="w-4 h-4 text-blue-400 shrink-0" />
-                                <span className="truncate">{f.file_name}</span>
-                                {f.doc_type && (
-                                  <span className="text-[11px] px-2 py-0.5 rounded bg-white/5 text-gray-300">
-                                    {f.doc_type}
-                                  </span>
-                                )}
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 text-sm font-medium text-white min-w-0">
+                                  <FileText className="w-4 h-4 text-blue-400 shrink-0" />
+                                  <span className="truncate">{f.file_name}</span>
+                                  {f.doc_type && (
+                                    <span className="text-[11px] px-2 py-0.5 rounded bg-white/5 text-gray-300 shrink-0">
+                                      {f.doc_type}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteCaseFile(f.id)}
+                                  title="Видалити документ"
+                                  className="p-1.5 rounded-lg hover:bg-red-500/15 text-gray-400 hover:text-red-400 transition shrink-0"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
                               </div>
                               {f.summary && (
                                 <p className="text-xs text-gray-400 mt-1.5 leading-relaxed">
@@ -1602,8 +1622,8 @@ export default function YourEyePage() {
                   <div
                     key={n.id}
                     className={`p-4 rounded-xl border transition ${n.is_read
-                        ? "bg-[#1e1f20]/60 border-white/5"
-                        : "bg-[#1e1f20] border-blue-500/30"
+                      ? "bg-[#1e1f20]/60 border-white/5"
+                      : "bg-[#1e1f20] border-blue-500/30"
                       }`}
                   >
                     <div className="flex items-start justify-between gap-3">

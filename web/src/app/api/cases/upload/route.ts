@@ -157,3 +157,38 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: message }, { status: 500 });
     }
 }
+
+export async function DELETE(req: Request) {
+    try {
+        const { searchParams } = new URL(req.url);
+        const fileId = searchParams.get("fileId")?.trim();
+
+        if (!fileId) {
+            return NextResponse.json({ error: "Не передано fileId" }, { status: 400 });
+        }
+
+        const { error: chunksErr } = await supabaseAdmin
+            .from("case_file_chunks")
+            .delete()
+            .eq("file_id", fileId);
+        if (chunksErr) throw chunksErr;
+
+        const { error: timelineErr } = await supabaseAdmin
+            .from("case_timeline")
+            .delete()
+            .eq("file_id", fileId);
+        if (timelineErr) throw timelineErr;
+
+        const { error: fileErr } = await supabaseAdmin
+            .from("case_files")
+            .delete()
+            .eq("id", fileId);
+        if (fileErr) throw fileErr;
+
+        return NextResponse.json({ ok: true });
+    } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Помилка видалення файлу";
+        console.error("Delete file error:", err);
+        return NextResponse.json({ error: message }, { status: 500 });
+    }
+}
