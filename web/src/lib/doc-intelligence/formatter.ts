@@ -16,15 +16,10 @@ import type {
 
 type FormattingRules = RuntimeProfile["formatting_rules"];
 
-// 1 мм = 56.6929 twips; 1 см = 566.929 twips; 1 pt = 2 half-points
 const mmToTwips = (mm: number) => Math.round(mm * 56.6929);
 const cmToTwips = (cm: number) => Math.round(cm * 566.929);
 const ptToHalfPt = (pt: number) => Math.round(pt * 2);
 
-/**
- * Об'єднує правила оформлення з пріоритетом:
- * профіль документа -> побажання/стиль адвоката (якщо передано).
- */
 export function resolveEffectiveFormatting(
     profile: RuntimeProfile,
     lawyerStyle?: LawyerStyleProfile | null
@@ -49,9 +44,6 @@ function mapAlignment(alignment: FormattingRules["alignment"]) {
     return AlignmentType.BOTH;
 }
 
-/**
- * Генерує готовий редагований файл .docx (Uint8Array / Buffer).
- */
 export async function buildDocxBuffer(
     content: DocumentContent,
     rules: FormattingRules
@@ -61,10 +53,10 @@ export async function buildDocxBuffer(
     const line = Math.round((rules.line_spacing || 1.15) * 240);
     const indent = cmToTwips(rules.paragraph_indent_cm ?? 1.25);
     const bodyAlign = mapAlignment(rules.alignment);
+    const roleLabel = content.signature_block.role_label?.trim() || "Адвокат";
 
     const children: Paragraph[] = [];
 
-    // 1. Шапка (адресат, учасники, реквізити) — праворуч з відступом
     for (const hLine of content.header_lines) {
         children.push(
             new Paragraph({
@@ -75,7 +67,6 @@ export async function buildDocxBuffer(
         );
     }
 
-    // 2. Назва документа
     children.push(
         new Paragraph({
             alignment: AlignmentType.CENTER,
@@ -96,7 +87,6 @@ export async function buildDocxBuffer(
         );
     }
 
-    // 3. Основні розділи
     for (const section of content.sections) {
         if (section.heading) {
             children.push(
@@ -122,7 +112,6 @@ export async function buildDocxBuffer(
         }
     }
 
-    // 4. Прохальна частина / вимоги
     if (content.claims.length > 0) {
         children.push(
             new Paragraph({
@@ -144,7 +133,6 @@ export async function buildDocxBuffer(
         });
     }
 
-    // 5. Додатки
     if (content.attachments_list.length > 0) {
         children.push(
             new Paragraph({
@@ -167,7 +155,6 @@ export async function buildDocxBuffer(
         });
     }
 
-    // 6. Дата та підпис
     children.push(
         new Paragraph({
             spacing: { before: 320, after: 60, line },
@@ -187,7 +174,7 @@ export async function buildDocxBuffer(
             spacing: { before: 120, line },
             children: [
                 new TextRun({
-                    text: `${content.signature_block.role_label} _______________ ${content.signature_block.name}`,
+                    text: `${roleLabel} _______________ ${content.signature_block.name}`,
                     font,
                     size,
                 }),
@@ -251,15 +238,12 @@ function escapeHtml(text: string): string {
         .replaceAll('"', "&quot;");
 }
 
-/**
- * Генерує чистий HTML для миттєвого перегляду та збереження в PDF через друк браузера
- * (працює без серверних бінарників і відповідає лімітам Vercel Free Tier).
- */
 export function renderDocumentToPrintHtml(
     content: DocumentContent,
     rules: FormattingRules
 ): string {
     const { top, right, bottom, left } = rules.margins_mm;
+    const roleLabel = content.signature_block.role_label?.trim() || "Адвокат";
     const headerHtml = content.header_lines
         .map((l) => `<p class="hdr">${escapeHtml(l)}</p>`)
         .join("\n");
@@ -333,7 +317,7 @@ export function renderDocumentToPrintHtml(
   ${claimsHtml}
   ${attachmentsHtml}
   <p class="sig-date">${escapeHtml(content.signature_block.date_place ?? "«___» _________ 202_ р.")}</p>
-  <p class="sig-line">${escapeHtml(content.signature_block.role_label)} _______________ ${escapeHtml(content.signature_block.name)}</p>
+  <p class="sig-line">${escapeHtml(roleLabel)} _______________ ${escapeHtml(content.signature_block.name)}</p>
 </body>
 </html>`;
 }

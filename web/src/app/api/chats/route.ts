@@ -1,21 +1,99 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 
+type NormalizedCitation = {
+    title: string;
+    article: string;
+    valid_from: string;
+    valid_to: string | null;
+    source_url: string | null;
+};
+
+type NormalizedCourtCitation = {
+    court: string;
+    case_number: string;
+    decision_date: string | null;
+    title: string;
+    status: string;
+    source_url: string | null;
+};
+
+type NormalizedExternalSource = {
+    url: string;
+    title: string;
+};
+
+function normalizeMessageRow(row: {
+    id: string;
+    role: string;
+    content: string;
+    attachments: unknown;
+    citations: unknown;
+    created_at: string;
+}) {
+    const raw = row.citations;
+    const isMetaObject = raw && typeof raw === "object" && !Array.isArray(raw);
+    const meta = isMetaObject ? (raw as Record<string, unknown>) : null;
+
+    const norms: NormalizedCitation[] = meta
+        ? (Array.isArray(meta.norms) ? (meta.norms as NormalizedCitation[]) : [])
+        : Array.isArray(raw)
+            ? (raw as NormalizedCitation[])
+            : [];
+
+    const courtCitations: NormalizedCourtCitation[] = Array.isArray(meta?.courtCitations)
+        ? (meta.courtCitations as NormalizedCourtCitation[])
+        : [];
+
+    const externalSources: NormalizedExternalSource[] = Array.isArray(meta?.externalSources)
+        ? (meta.externalSources as NormalizedExternalSource[])
+        : [];
+
+    const toolTrace = Array.isArray(meta?.toolTrace) ? meta.toolTrace : [];
+
+    return {
+        id: row.id,
+        role: row.role,
+        content: row.content,
+        attachments: Array.isArray(row.attachments) ? row.attachments : [],
+        citations: norms,
+        courtCitations,
+        externalSources,
+        verification: meta?.verification ?? null,
+        criticalReview: meta?.criticalReview ?? null,
+        contradictionReport: meta?.contradictionReport ?? null,
+        toolTrace,
+        usedFallback: Boolean(meta?.usedFallback),
+        modelUsed: typeof meta?.modelUsed === "string" ? meta.modelUsed : undefined,
+        created_at: row.created_at,
+    };
+}
+
 export async function GET(req: Request) {
     try {
         const { searchParams } = new URL(req.url);
         const chatId = searchParams.get("chatId");
 
-        // Якщо передано chatId — повертаємо повідомлення конкретного чату
+        // Якщо передано chatId — повертаємо повідомлення конкретного чату з повним мета-блоком
         if (chatId) {
             const { data, error } = await supabaseAdmin
                 .from("messages")
-                .select("id, role, content, citations, created_at")
+                .select("id, role, content, attachments, citations, created_at")
                 .eq("chat_id", chatId)
                 .order("created_at", { ascending: true });
 
             if (error) throw error;
-            return NextResponse.json({ messages: data ?? [] });
+
+            const messages = ((data ?? []) as Array<{
+                id: string;
+                role: string;
+                content: string;
+                attachments: unknown;
+                citations: unknown;
+                created_at: string;
+            }>).map(normalizeMessageRow);
+
+            return NextResponse.json({ messages });
         }
 
         // Інакше — список усіх чатів для лівої панелі
@@ -49,6 +127,7 @@ export async function DELETE(req: Request) {
         return NextResponse.json({ error: message }, { status: 500 });
     }
 }
+
 export async function POST(req: Request) {
     try {
         const body = await req.json().catch(() => ({}));

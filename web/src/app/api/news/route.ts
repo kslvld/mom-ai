@@ -3,14 +3,27 @@ import { supabaseAdmin } from "@/lib/supabase";
 
 export async function GET() {
     try {
-        const { data, error } = await supabaseAdmin
-            .from("legal_news")
-            .select("id, title, summary, category, source_url, published_at, is_read")
-            .order("published_at", { ascending: false })
-            .limit(50);
+        const [newsRes, syncRes] = await Promise.all([
+            supabaseAdmin
+                .from("legal_news")
+                .select("id, title, summary, category, source_url, published_at, is_read")
+                .order("published_at", { ascending: false })
+                .limit(50),
+            supabaseAdmin
+                .from("sync_runs")
+                .select("id, status, started_at, finished_at, summary")
+                .order("started_at", { ascending: false })
+                .limit(1),
+        ]);
 
-        if (error) throw error;
-        return NextResponse.json({ news: data ?? [] });
+        if (newsRes.error) throw newsRes.error;
+
+        const lastSyncRun = syncRes.error ? null : (syncRes.data?.[0] ?? null);
+
+        return NextResponse.json({
+            news: newsRes.data ?? [],
+            lastSyncRun,
+        });
     } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Помилка завантаження новин";
         return NextResponse.json({ error: message }, { status: 500 });

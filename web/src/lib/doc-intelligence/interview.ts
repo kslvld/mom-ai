@@ -5,10 +5,6 @@ import type {
     RuntimeProfile,
 } from "./types";
 
-/**
- * Детерміновано визначає, яких обов'язкових/умовних даних бракує,
- * не ставлячи запитання повторно для вже відомих полів.
- */
 export function buildOpenQuestions(
     profile: RuntimeProfile,
     knownData: Record<string, KnownFact>,
@@ -18,7 +14,6 @@ export function buildOpenQuestions(
         (inp) => !knownData[inp.key]?.value?.trim()
     );
 
-    // Спочатку обов'язкові, потім умовні; опціональні не спамимо
     const prioritized = [
         ...missing.filter((m) => m.criticality === "mandatory"),
         ...missing.filter((m) => m.criticality === "conditional"),
@@ -105,11 +100,7 @@ ${userMessage}
     for (const [key, rawValue] of Object.entries(raw.extracted ?? {})) {
         if (!allowedKeys.has(key)) continue;
 
-        const value =
-            typeof rawValue === "string"
-                ? rawValue.trim()
-                : "";
-
+        const value = typeof rawValue === "string" ? rawValue.trim() : "";
         if (!value) continue;
 
         result[key] = {
@@ -131,12 +122,8 @@ const ANSWER_PARSER_PROMPT = `Ти — модуль розбору відпов�
     "field_key": "точне значення, яке повідомив адвокат"
   }
 }
-Якщо відповідь не містить даних для якогось ключа — НЕ включай його і нічого не вигадуй.`;
+Якщо відповідь не містить даних для якогось ключа (наприклад, "не знаю" або "уточню пізніше") — НЕ включай його і нічого не вигадуй.`;
 
-/**
- * Розбирає вільну відповідь адвоката та оновлює knownData.
- * Дозволяє оновлювати тільки ті поля, про які система запитувала.
- */
 export async function parseLawyerAnswers(
     userMessage: string,
     openQuestions: OpenQuestion[],
@@ -166,22 +153,13 @@ ${userMessage}
         answers?: Record<string, unknown>;
     }>(ANSWER_PARSER_PROMPT, prompt);
 
-    const allowedKeys = new Set(
-        openQuestions.map((question) => question.key)
-    );
-
-    const updatedKnown: Record<string, KnownFact> = {
-        ...existingKnown,
-    };
+    const allowedKeys = new Set(openQuestions.map((question) => question.key));
+    const updatedKnown: Record<string, KnownFact> = { ...existingKnown };
 
     for (const [key, rawValue] of Object.entries(raw.answers ?? {})) {
         if (!allowedKeys.has(key)) continue;
 
-        const clean =
-            typeof rawValue === "string"
-                ? rawValue.trim()
-                : "";
-
+        const clean = typeof rawValue === "string" ? rawValue.trim() : "";
         if (!clean) continue;
 
         updatedKnown[key] = {
@@ -195,9 +173,8 @@ ${userMessage}
     const stillOpen = openQuestions
         .map((question) => ({
             ...question,
-            resolved: Boolean(
-                updatedKnown[question.key]?.value?.trim()
-            ),
+            asked: true,
+            resolved: Boolean(updatedKnown[question.key]?.value?.trim()),
         }))
         .filter((question) => !question.resolved);
 

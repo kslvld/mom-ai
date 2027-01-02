@@ -1,6 +1,10 @@
 import { Type, type FunctionDeclaration } from "@google/genai";
 import { supabaseAdmin } from "@/lib/supabase";
 import { getEmbedding } from "@/lib/llm";
+import {
+    getCachedExternalSource,
+    recordExternalSourceCheck,
+} from "@/lib/source-registry";
 
 export type CollectedLegalNorm = {
     unit_id: number;
@@ -30,6 +34,13 @@ export type SessionEvidence = {
     norms: Map<number, CollectedLegalNorm>;
     courtPositions: Map<number, CollectedCourtPosition>;
     caseSources: Set<string>;
+    externalSources: Array<{
+        url: string;
+        title: string;
+        excerpt: string;
+        fetchedAt?: string;
+        fromCache?: boolean;
+    }>;
 };
 
 export function createSessionEvidence(): SessionEvidence {
@@ -37,7 +48,29 @@ export function createSessionEvidence(): SessionEvidence {
         norms: new Map(),
         courtPositions: new Map(),
         caseSources: new Set(),
+        externalSources: [],
     };
+}
+
+const ALLOWED_OFFICIAL_HOSTS = new Set([
+    "zakon.rada.gov.ua",
+    "court.gov.ua",
+    "supreme.court.gov.ua",
+    "ccu.gov.ua",
+    "reyestr.court.gov.ua",
+    "hudoc.echr.coe.int",
+]);
+
+function stripHtmlToText(html: string): string {
+    return html
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;/g, " ")
+        .replace(/&amp;/g, "&")
+        .replace(/&quot;/g, '"')
+        .replace(/\s+/g, " ")
+        .trim();
 }
 
 export const LEGAL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
@@ -132,7 +165,7 @@ export const LEGAL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     {
         name: "update_case_memory",
         description:
-            "Зберігає нові важливі факти, учасників, ключові дати або робочі гіпотези в довготривалу пам'ять поточної справи.",
+            "Зберігає нові важливі факти, учасників, ключові дати або робочі гіпотези в довготривалу пам'ять поточної справи. Гіпотези та спірні дані позначає як такі, що потребують підтвердження адвоката.",
         parameters: {
             type: Type.OBJECT,
             properties: {
@@ -140,6 +173,11 @@ export const LEGAL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                     type: Type.ARRAY,
                     items: { type: Type.STRING },
                     description: "Нові встановлені факти у справі",
+                },
+                hypotheses: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: "Робочі гіпотези / непідтверджені висновки (потребують підтвердження адвоката)",
                 },
                 participants: {
                     type: Type.ARRAY,
@@ -151,6 +189,21 @@ export const LEGAL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                     description: "Ключова дата події у форматі YYYY-MM-DD",
                 },
             },
+        },
+    },
+    {
+        name: "fetch_external_official_source",
+        description:
+            "Читає офіційну вебсторінку з білого списку (zakon.rada.gov.ua, court.gov.ua, supreme.court.gov.ua, ccu.gov.ua, reyestr.court.gov.ua, hudoc.echr.coe.int), якщо в локальній базі бракує акту або потрібна перевірка актуальності.",
+        parameters: {
+            type: Type.OBJECT,
+            properties: {
+                url: {
+                    type: Type.STRING,
+                    description: "Повний HTTPS-URL офіційного джерела",
+                },
+            },
+            required: ["url"],
         },
     },
 ];
@@ -167,7 +220,10 @@ export async function executeLegalTool(
         if (!query) return { results: [], note: "Порожній запит" };
 
         const today = new Date().toISOString().slice(0, 10);
-        const targetDate = typeof args.target_date === "string" ? args.target_date : today;
+        const targetDate =
+            typeof args.target_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.target_date)
+                ? args.target_date
+                : today;
         const shortCode = typeof args.short_code === "string" ? args.short_code : null;
         const article = typeof args.article === "string" ? args.article : null;
         const matchCount = Math.min(Math.max(Number(args.match_count ?? 6), 1), 10);
@@ -186,7 +242,6 @@ export async function executeLegalTool(
 
         let rows = (data as CollectedLegalNorm[]) ?? [];
 
-        // Якщо жорсткий фільтр нічого не дав — робимо ширший пошук без фільтру
         if (rows.length === 0 && (shortCode || article)) {
             const fallback = await supabaseAdmin.rpc("hybrid_legal_search", {
                 query_text: query,
@@ -295,42 +350,64 @@ export async function executeLegalTool(
         }
 
         const query = String(args.query ?? "").trim();
+        const keywords = Array.from(
+            new Set(
+                query
+                    .toLowerCase()
+                    .split(/[^а-яіїєґa-z0-9-]+/i)
+                    .map((w) => w.replace(/[%_,()]/g, "").trim())
+                    .filter((w) => w.length >= 3)
+            )
+        ).slice(0, 4);
+
         const [{ data: files }, { data: timeline }, { data: contradictions }] =
             await Promise.all([
                 supabaseAdmin
                     .from("case_files")
                     .select("id, file_name, doc_type, doc_date, summary, doc_passport")
                     .eq("case_id", caseId)
-                    .limit(60),
+                    .limit(80),
                 supabaseAdmin
                     .from("case_timeline")
                     .select("event_date, event_date_raw, title, details")
                     .eq("case_id", caseId)
                     .order("event_date", { ascending: true })
-                    .limit(40),
+                    .limit(50),
                 supabaseAdmin
                     .from("case_contradictions")
                     .select("topic, description, severity, status")
                     .eq("case_id", caseId)
-                    .limit(20),
+                    .limit(30),
             ]);
 
-        // Пошук найбільш релевантних чанків файлів за ключовим словом
-        const { data: chunks } = await supabaseAdmin
+        const chunkQuery = supabaseAdmin
             .from("case_file_chunks")
             .select("file_id, page_or_section, content")
-            .eq("case_id", caseId)
-            .ilike("content", `%${query.slice(0, 60)}%`)
-            .limit(10);
+            .eq("case_id", caseId);
 
+        const { data: rawChunks } =
+            keywords.length > 0
+                ? await chunkQuery
+                    .or(keywords.map((k) => `content.ilike.%${k}%`).join(","))
+                    .limit(16)
+                : await chunkQuery.limit(12);
+
+        const fileMap = new Map<string, string>();
         for (const f of files ?? []) {
             evidence.caseSources.add(f.file_name);
+            fileMap.set(f.id, f.file_name);
         }
+
+        const matchingChunks = (rawChunks ?? []).map((c) => ({
+            ...c,
+            source_file: fileMap.get(c.file_id) ?? "невідомий файл",
+            file_name: fileMap.get(c.file_id) ?? "невідомий файл",
+        }));
 
         return {
             files_count: (files ?? []).length,
             files: files ?? [],
-            matching_chunks: chunks ?? [],
+            matching_chunks: matchingChunks,
             timeline: timeline ?? [],
             contradictions: contradictions ?? [],
         };
@@ -348,6 +425,12 @@ export async function executeLegalTool(
             .single();
 
         const prevMemory = (existing?.case_memory ?? {}) as Record<string, unknown>;
+        const prevPending = (prevMemory.pending_confirmation ?? {}) as Record<string, unknown>;
+
+        const newHypotheses = Array.isArray(args.hypotheses)
+            ? args.hypotheses.map(String).filter(Boolean)
+            : [];
+
         const mergedMemory = {
             ...prevMemory,
             ...(Array.isArray(args.key_facts)
@@ -370,11 +453,24 @@ export async function executeLegalTool(
                     ),
                 }
                 : {}),
+            pending_confirmation: {
+                ...prevPending,
+                hypotheses: Array.from(
+                    new Set([
+                        ...((prevPending.hypotheses as string[]) ?? []),
+                        ...newHypotheses,
+                    ])
+                ),
+            },
             updated_at: new Date().toISOString(),
         };
 
         const updatePayload: Record<string, unknown> = { case_memory: mergedMemory };
-        if (typeof args.incident_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.incident_date)) {
+        if (
+            typeof args.incident_date === "string" &&
+            /^\d{4}-\d{2}-\d{2}$/.test(args.incident_date) &&
+            !existing?.incident_date
+        ) {
             updatePayload.incident_date = args.incident_date;
         }
 
@@ -384,7 +480,110 @@ export async function executeLegalTool(
             .eq("id", caseId);
 
         if (error) return { updated: false, error: error.message };
-        return { updated: true, case_memory: mergedMemory };
+        return {
+            updated: true,
+            requires_lawyer_confirmation: newHypotheses.length > 0,
+            case_memory: mergedMemory,
+        };
+    }
+
+    if (name === "fetch_external_official_source") {
+        const rawUrl = String(args.url ?? "").trim();
+        let parsed: URL;
+        try {
+            parsed = new URL(rawUrl);
+        } catch {
+            return { error: "Некоректний URL" };
+        }
+
+        if (parsed.protocol !== "https:" || !ALLOWED_OFFICIAL_HOSTS.has(parsed.hostname)) {
+            return {
+                error:
+                    "Дозволено лише HTTPS-сторінки з офіційного білого списку (zakon.rada.gov.ua, court.gov.ua, supreme.court.gov.ua, ccu.gov.ua, reyestr.court.gov.ua, hudoc.echr.coe.int).",
+            };
+        }
+
+        const normalizedUrl = parsed.toString();
+        const cached = getCachedExternalSource(normalizedUrl);
+        if (cached) {
+            evidence.externalSources.push({
+                url: cached.url,
+                title: cached.title,
+                excerpt: cached.excerpt,
+                fetchedAt: cached.fetchedAt,
+                fromCache: true,
+            });
+            return {
+                url: cached.url,
+                title: cached.title,
+                excerpt: cached.excerpt,
+                fetched_at: cached.fetchedAt,
+                from_cache: true,
+            };
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+            const resp = await fetch(normalizedUrl, {
+                signal: controller.signal,
+                headers: { "User-Agent": "YourEyeLegalAgent/1.0" },
+            });
+            if (!resp.ok) {
+                await recordExternalSourceCheck({
+                    url: normalizedUrl,
+                    host: parsed.hostname,
+                    title: parsed.hostname,
+                    excerpt: "",
+                    status: "error",
+                    errorMessage: `HTTP ${resp.status}`,
+                });
+                return { error: `HTTP ${resp.status} при запиті до ${parsed.hostname}` };
+            }
+            const html = await resp.text();
+            const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            const title = titleMatch
+                ? stripHtmlToText(titleMatch[1]).slice(0, 200)
+                : parsed.hostname;
+            const excerpt = stripHtmlToText(html).slice(0, 4000);
+
+            const recorded = await recordExternalSourceCheck({
+                url: normalizedUrl,
+                host: parsed.hostname,
+                title,
+                excerpt,
+                status: "ok",
+            });
+
+            evidence.externalSources.push({
+                url: recorded.url,
+                title: recorded.title,
+                excerpt: recorded.excerpt,
+                fetchedAt: recorded.fetchedAt,
+                fromCache: false,
+            });
+            return {
+                url: recorded.url,
+                title: recorded.title,
+                excerpt: recorded.excerpt,
+                fetched_at: recorded.fetchedAt,
+                from_cache: false,
+            };
+        } catch (err) {
+            const msg =
+                err instanceof Error ? err.message : "Не вдалося отримати офіційну сторінку";
+            await recordExternalSourceCheck({
+                url: normalizedUrl,
+                host: parsed.hostname,
+                title: parsed.hostname,
+                excerpt: "",
+                status: "error",
+                errorMessage: msg,
+            });
+            return { error: msg };
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     return { error: `Невідомий інструмент: ${name}` };

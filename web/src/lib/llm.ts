@@ -4,8 +4,13 @@ import {
     type FunctionDeclaration,
     type Part,
 } from "@google/genai";
+import Groq from "groq-sdk";
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+const geminiApiKey = process.env.GEMINI_API_KEY;
+const ai = geminiApiKey ? new GoogleGenAI({ apiKey: geminiApiKey }) : null;
+
+const groqApiKey = process.env.GROQ_API_KEY;
+const groq = groqApiKey ? new Groq({ apiKey: groqApiKey }) : null;
 
 // Можна перевизначити в web/.env.local без змін коду
 export const FAST_MODEL =
@@ -16,6 +21,8 @@ export const BACKUP_MODEL_1 =
     process.env.GEMINI_BACKUP_MODEL_1 || "gemini-2.5-flash-lite";
 export const BACKUP_MODEL_2 =
     process.env.GEMINI_BACKUP_MODEL_2 || "gemini-2.5-flash";
+export const GROQ_FALLBACK_MODEL =
+    process.env.GROQ_FALLBACK_MODEL || "llama-3.3-70b-versatile";
 export const EMBED_MODEL = "gemini-embedding-001";
 
 export type ChatTurn = {
@@ -30,24 +37,45 @@ export type InlineAttachment = {
 };
 
 const FRIENDLY_OVERLOAD_ERROR = "Спробуйте ще раз через 5-10 секунд";
+const RETRY_DELAY_MS = 1500;
+const DEFAULT_MAX_WALL_TIME_MS = 50_000;
 
-function sleep(ms: number) {
+function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function isRetryableError(err: unknown): boolean {
-    const msg = err instanceof Error ? err.message : String(err);
-    return (
-        msg.includes("429") ||
-        msg.includes("RESOURCE_EXHAUSTED") ||
-        msg.includes("quota") ||
-        msg.includes("503") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.includes("high demand") ||
-        msg.includes("overloaded") ||
-        msg.includes("500") ||
-        msg.includes("INTERNAL")
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    return /429|500|503|504|resource_exhausted|quota|unavailable|high demand|overloaded|internal|timeout/i.test(
+        msg
     );
+}
+
+function parseJsonSafe<T>(rawText: string): T {
+    const cleaned = rawText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+
+    if (!cleaned) {
+        return {} as T;
+    }
+
+    try {
+        return JSON.parse(cleaned) as T;
+    } catch {
+        const start = cleaned.indexOf("{");
+        const end = cleaned.lastIndexOf("}");
+        if (start !== -1 && end > start) {
+            try {
+                return JSON.parse(cleaned.slice(start, end + 1)) as T;
+            } catch {
+                return {} as T;
+            }
+        }
+        return {} as T;
+    }
 }
 
 /**
@@ -55,16 +83,13 @@ function isRetryableError(err: unknown): boolean {
  * 1) основна -> (1.5s) -> основна
  * 2) резервна 1 -> резервна 2
  * 3) повернення до основної (фінальна спроба)
- *
- * Після успішної відповіді будь-якої резервної моделі наступний запит
- * автоматично знову починається з основної.
  */
 function buildModelCycle(
     primary: string
 ): Array<{ model: string; delayBeforeMs: number }> {
     const cycle: Array<{ model: string; delayBeforeMs: number }> = [
         { model: primary, delayBeforeMs: 0 },
-        { model: primary, delayBeforeMs: 1500 },
+        { model: primary, delayBeforeMs: RETRY_DELAY_MS },
     ];
 
     for (const backup of [BACKUP_MODEL_1, BACKUP_MODEL_2]) {
@@ -73,35 +98,126 @@ function buildModelCycle(
         }
     }
 
-    cycle.push({ model: primary, delayBeforeMs: 1500 });
+    cycle.push({ model: primary, delayBeforeMs: RETRY_DELAY_MS });
     return cycle;
 }
 
-async function runWithModelCycle<T>(
-    primaryModel: string,
-    fn: (model: string) => Promise<T>
-): Promise<{ result: T; usedFallback: boolean }> {
+export async function generateGroqText(
+    systemInstruction: string,
+    userPrompt: string,
+    history: ChatTurn[] = [],
+    jsonMode = false
+): Promise<string> {
+    if (!groq) {
+        throw new Error(FRIENDLY_OVERLOAD_ERROR);
+    }
+
+    const messages: Array<{
+        role: "system" | "user" | "assistant";
+        content: string;
+    }> = [
+            { role: "system", content: systemInstruction },
+            ...history.slice(-10).map((h) => ({
+                role: h.role === "assistant" ? ("assistant" as const) : ("user" as const),
+                content: h.content,
+            })),
+            { role: "user", content: userPrompt },
+        ];
+
+    const completion = await groq.chat.completions.create({
+        model: GROQ_FALLBACK_MODEL,
+        temperature: jsonMode ? 0 : 0.15,
+        messages,
+        ...(jsonMode ? { response_format: { type: "json_object" as const } } : {}),
+    });
+
+    const text = completion.choices?.[0]?.message?.content?.trim() ?? "";
+    if (!text) {
+        throw new Error(FRIENDLY_OVERLOAD_ERROR);
+    }
+    return text;
+}
+
+async function runWithModelCycle<T>(params: {
+    primaryModel: string;
+    systemInstruction: string;
+    historyForGroq?: ChatTurn[];
+    promptForGroq?: string;
+    jsonMode?: boolean;
+    deadlineAt?: number;
+    fn: (client: GoogleGenAI, model: string) => Promise<T>;
+    parseGroq?: (text: string) => T;
+}): Promise<{ result: T; usedFallback: boolean; modelUsed: string }> {
+    const {
+        primaryModel,
+        systemInstruction,
+        historyForGroq = [],
+        promptForGroq,
+        jsonMode = false,
+        deadlineAt,
+        fn,
+        parseGroq,
+    } = params;
+
     const cycle = buildModelCycle(primaryModel);
     let lastError: unknown;
+    let geminiExhaustedByTransient = false;
 
-    for (let i = 0; i < cycle.length; i++) {
-        const { model, delayBeforeMs } = cycle[i];
-        if (delayBeforeMs > 0) {
-            await sleep(delayBeforeMs);
-        }
-
-        try {
-            const result = await fn(model);
-            return { result, usedFallback: model !== primaryModel };
-        } catch (err) {
-            lastError = err;
-            if (!isRetryableError(err)) {
-                // Якщо це не перегруз (наприклад, невірний ключ) — не ганяємо цикл
-                throw err;
+    if (ai) {
+        for (let i = 0; i < cycle.length; i++) {
+            const { model, delayBeforeMs } = cycle[i];
+            if (delayBeforeMs > 0) {
+                const remainingMs = deadlineAt ? deadlineAt - Date.now() : delayBeforeMs;
+                if (remainingMs <= 400) {
+                    break;
+                }
+                await sleep(Math.min(delayBeforeMs, Math.max(0, remainingMs - 200)));
             }
-            console.warn(
-                `[llm] Спроба ${i + 1}/${cycle.length} (${model}) не вдалась через перегруз, йду далі...`
+
+            try {
+                const result = await fn(ai, model);
+                return {
+                    result,
+                    usedFallback: model !== primaryModel,
+                    modelUsed: model,
+                };
+            } catch (err) {
+                lastError = err;
+                if (!isRetryableError(err)) {
+                    throw err;
+                }
+                geminiExhaustedByTransient = true;
+                console.warn(
+                    `[llm] Спроба ${i + 1}/${cycle.length} (${model}) не вдалась через перегруз, йду далі...`
+                );
+            }
+        }
+    } else {
+        geminiExhaustedByTransient = true;
+    }
+
+    const canTryGroq =
+        geminiExhaustedByTransient &&
+        groq &&
+        promptForGroq &&
+        (!deadlineAt || deadlineAt - Date.now() > 1500);
+
+    if (canTryGroq) {
+        try {
+            const groqText = await generateGroqText(
+                systemInstruction,
+                promptForGroq,
+                historyForGroq,
+                jsonMode
             );
+            const parsed = parseGroq ? parseGroq(groqText) : (groqText as unknown as T);
+            return {
+                result: parsed,
+                usedFallback: true,
+                modelUsed: GROQ_FALLBACK_MODEL,
+            };
+        } catch (groqErr) {
+            console.error("[llm] Groq fallback також не вдався:", groqErr);
         }
     }
 
@@ -110,15 +226,22 @@ async function runWithModelCycle<T>(
 }
 
 export async function getEmbedding(text: string): Promise<number[]> {
+    if (!ai) return [];
+    const trimmed = text.slice(0, 7000).trim();
+    if (!trimmed) return [];
+
     try {
         const res = await ai.models.embedContent({
             model: EMBED_MODEL,
-            contents: text.slice(0, 7000),
+            contents: trimmed,
             config: { outputDimensionality: 768 },
         });
         return res.embeddings?.[0]?.values ?? [];
     } catch (err) {
-        console.warn("[llm] Embedding недоступний (ліміт/429), повертаю порожній вектор");
+        console.warn(
+            "[llm] Embedding недоступний (ліміт/429 або мережа), повертаю порожній вектор:",
+            err instanceof Error ? err.message : String(err)
+        );
         return [];
     }
 }
@@ -140,13 +263,19 @@ export async function generateText(
         { role: "user", parts: [{ text: userPrompt }] },
     ];
 
-    const { result } = await runWithModelCycle(primaryModel, async (model) => {
-        const res = await ai.models.generateContent({
-            model,
-            contents,
-            config: { systemInstruction, temperature },
-        });
-        return res.text ?? "";
+    const { result } = await runWithModelCycle({
+        primaryModel,
+        systemInstruction,
+        historyForGroq: history,
+        promptForGroq: userPrompt,
+        fn: async (client, model) => {
+            const res = await client.models.generateContent({
+                model,
+                contents,
+                config: { systemInstruction, temperature },
+            });
+            return res.text ?? "";
+        },
     });
 
     return result;
@@ -159,17 +288,24 @@ export async function generateJson<T>(
 ): Promise<T> {
     const primaryModel = options?.strong ? STRONG_MODEL : FAST_MODEL;
 
-    const { result } = await runWithModelCycle(primaryModel, async (model) => {
-        const res = await ai.models.generateContent({
-            model,
-            contents: userPrompt,
-            config: {
-                systemInstruction,
-                temperature: 0,
-                responseMimeType: "application/json",
-            },
-        });
-        return JSON.parse(res.text ?? "{}") as T;
+    const { result } = await runWithModelCycle({
+        primaryModel,
+        systemInstruction,
+        promptForGroq: `${userPrompt}\n\nПоверни ТІЛЬКИ валідний JSON-об'єкт.`,
+        jsonMode: true,
+        fn: async (client, model) => {
+            const res = await client.models.generateContent({
+                model,
+                contents: userPrompt,
+                config: {
+                    systemInstruction,
+                    temperature: 0,
+                    responseMimeType: "application/json",
+                },
+            });
+            return parseJsonSafe<T>(res.text ?? "{}");
+        },
+        parseGroq: (text) => parseJsonSafe<T>(text),
     });
 
     return result;
@@ -183,11 +319,14 @@ export type ToolExecutor = (
 export type AgentRunResult = {
     text: string;
     usedFallback: boolean;
-    toolTrace: Array<{ name: string; args: Record<string, unknown> }>;
+    modelUsed: string;
+    timedOut: boolean;
+    toolTrace: Array<{ name: string; args: Record<string, unknown>; cached?: boolean }>;
 };
 
 /**
- * Автономний агентний цикл з Function Calling і ротацією моделей Gemini при 503/429.
+ * Автономний агентний цикл з Function Calling, контролем дедлайну
+ * і ротацією моделей Gemini + Groq fallback.
  */
 export async function runAgentLoop(params: {
     systemInstruction: string;
@@ -197,6 +336,7 @@ export async function runAgentLoop(params: {
     tools: FunctionDeclaration[];
     executeTool: ToolExecutor;
     maxIterations?: number;
+    maxWallTimeMs?: number;
     strong?: boolean;
 }): Promise<AgentRunResult> {
     const {
@@ -207,21 +347,32 @@ export async function runAgentLoop(params: {
         tools,
         executeTool,
         maxIterations = 6,
+        maxWallTimeMs = DEFAULT_MAX_WALL_TIME_MS,
         strong = true,
     } = params;
 
     const primaryModel = strong ? STRONG_MODEL : FAST_MODEL;
-    const toolTrace: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const deadlineAt = Date.now() + maxWallTimeMs;
+    const toolTrace: Array<{
+        name: string;
+        args: Record<string, unknown>;
+        cached?: boolean;
+    }> = [];
+    const toolCache = new Map<string, Record<string, unknown>>();
     let usedFallback = false;
+    let modelUsed = primaryModel;
+    let timedOut = false;
 
     const userParts: Part[] = [{ text: userMessage }];
     for (const att of attachments) {
-        userParts.push({
-            inlineData: {
-                mimeType: att.mimeType,
-                data: att.base64Data,
-            },
-        });
+        if (att.base64Data && att.mimeType) {
+            userParts.push({
+                inlineData: {
+                    mimeType: att.mimeType,
+                    data: att.base64Data,
+                },
+            });
+        }
     }
 
     const contents: Content[] = [
@@ -232,20 +383,50 @@ export async function runAgentLoop(params: {
         { role: "user", parts: userParts },
     ];
 
+    const buildGroqFallbackPrompt = () => {
+        const traceSummary =
+            toolTrace.length > 0
+                ? `\n\nВиконані інструменти та результати:\n${toolTrace
+                    .map((t) => {
+                        const key = `${t.name}:${JSON.stringify(t.args)}`;
+                        const cached = toolCache.get(key);
+                        return `- ${t.name}(${JSON.stringify(t.args)}): ${JSON.stringify(cached ?? {}).slice(0, 1500)}`;
+                    })
+                    .join("\n")}`
+                : "";
+        return `${userMessage}${traceSummary}`;
+    };
+
     for (let step = 0; step < maxIterations; step++) {
-        const stepOutcome = await runWithModelCycle(primaryModel, (model) =>
-            ai.models.generateContent({
-                model,
-                contents,
-                config: {
-                    systemInstruction,
-                    temperature: 0.15,
-                    tools: [{ functionDeclarations: tools }],
-                },
-            })
-        );
+        if (Date.now() >= deadlineAt) {
+            timedOut = true;
+            break;
+        }
+
+        const stepOutcome = await runWithModelCycle({
+            primaryModel,
+            systemInstruction,
+            historyForGroq: history,
+            promptForGroq: buildGroqFallbackPrompt(),
+            deadlineAt,
+            fn: (client, model) =>
+                client.models.generateContent({
+                    model,
+                    contents,
+                    config: {
+                        systemInstruction,
+                        temperature: 0.15,
+                        tools: [{ functionDeclarations: tools }],
+                    },
+                }),
+            parseGroq: (text) =>
+            ({ text, functionCalls: [] } as unknown as Awaited<
+                ReturnType<GoogleGenAI["models"]["generateContent"]>
+            >),
+        });
 
         if (stepOutcome.usedFallback) usedFallback = true;
+        modelUsed = stepOutcome.modelUsed;
 
         const response = stepOutcome.result;
         const functionCalls = response.functionCalls;
@@ -254,6 +435,8 @@ export async function runAgentLoop(params: {
             return {
                 text: response.text ?? "",
                 usedFallback,
+                modelUsed,
+                timedOut,
                 toolTrace,
             };
         }
@@ -267,17 +450,26 @@ export async function runAgentLoop(params: {
             functionCalls.map(async (call) => {
                 const toolName = call.name ?? "";
                 const toolArgs = (call.args ?? {}) as Record<string, unknown>;
-                toolTrace.push({ name: toolName, args: toolArgs });
+                const cacheKey = `${toolName}:${JSON.stringify(toolArgs)}`;
 
                 let result: Record<string, unknown>;
-                try {
-                    result = await executeTool(toolName, toolArgs);
-                } catch (e) {
-                    result = {
-                        error:
-                            e instanceof Error ? e.message : "Помилка виконання інструмента",
-                    };
+                let cached = false;
+                if (toolCache.has(cacheKey)) {
+                    result = toolCache.get(cacheKey)!;
+                    cached = true;
+                } else {
+                    try {
+                        result = await executeTool(toolName, toolArgs);
+                    } catch (e) {
+                        result = {
+                            error:
+                                e instanceof Error ? e.message : "Помилка виконання інструмента",
+                        };
+                    }
+                    toolCache.set(cacheKey, result);
                 }
+
+                toolTrace.push({ name: toolName, args: toolArgs, cached });
 
                 return {
                     functionResponse: {
@@ -291,29 +483,42 @@ export async function runAgentLoop(params: {
         contents.push({ role: "user", parts: responseParts });
     }
 
-    const finalOutcome = await runWithModelCycle(primaryModel, (model) =>
-        ai.models.generateContent({
-            model,
-            contents: [
-                ...contents,
-                {
-                    role: "user",
-                    parts: [
-                        {
-                            text: "Сформуй фінальну структуровану відповідь на основі вже зібраних даних та чітко вкажи, якщо якихось норм чи документів бракує.",
-                        },
-                    ],
-                },
-            ],
-            config: { systemInstruction, temperature: 0.15 },
-        })
-    );
+    const finalOutcome = await runWithModelCycle({
+        primaryModel,
+        systemInstruction,
+        historyForGroq: history,
+        promptForGroq: buildGroqFallbackPrompt(),
+        deadlineAt: Date.now() + 12_000,
+        fn: (client, model) =>
+            client.models.generateContent({
+                model,
+                contents: [
+                    ...contents,
+                    {
+                        role: "user",
+                        parts: [
+                            {
+                                text: "Сформуй фінальну структуровану відповідь на основі вже зібраних даних та чітко вкажи, якщо якихось норм чи документів бракує.",
+                            },
+                        ],
+                    },
+                ],
+                config: { systemInstruction, temperature: 0.15 },
+            }),
+        parseGroq: (text) =>
+        ({ text } as unknown as Awaited<
+            ReturnType<GoogleGenAI["models"]["generateContent"]>
+        >),
+    });
 
     if (finalOutcome.usedFallback) usedFallback = true;
+    modelUsed = finalOutcome.modelUsed;
 
     return {
         text: finalOutcome.result.text ?? "",
         usedFallback,
+        modelUsed,
+        timedOut,
         toolTrace,
     };
 }

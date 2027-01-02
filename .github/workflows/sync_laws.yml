@@ -3,11 +3,12 @@ name: Daily Legal Sync
 on:
   schedule:
     - cron: "0 4 * * *" # Щодня о 06:00 за Києвом (зимовий час)
-  workflow_dispatch:    # Можна запускати вручну кнопкою в GitHub
+  workflow_dispatch: # Можна запускати вручну кнопкою в GitHub
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -15,9 +16,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
-        run: pip install requests beautifulsoup4 python-dotenv supabase google-genai
+        run: pip install --upgrade pip && pip install requests beautifulsoup4 python-dotenv supabase google-genai
 
       - name: Run legal sync
         env:

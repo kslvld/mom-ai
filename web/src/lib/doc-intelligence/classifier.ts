@@ -37,6 +37,14 @@ const CLASSIFIER_PROMPT = `Ти — класифікатор юридичних 
 }
 Не обмежуйся типовими документами. Якщо документ рідкісний або нестандартний — коректно класифікуй його й сформуй точні search_queries для пошуку норм у базі.`;
 
+function sanitizeSlug(rawSlug: string, fallbackTitle: string): string {
+    const base = (rawSlug || fallbackTitle || "legal_document")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+    return base || "legal_document";
+}
+
 export async function classifyDocumentRequest(
     userRequest: string,
     caseSummary?: string
@@ -46,8 +54,14 @@ export async function classifyDocumentRequest(
         caseSummary ? `\nКонтекст справи:\n${caseSummary}` : "",
     ].join("");
 
-    const raw = await generateJson<unknown>(CLASSIFIER_PROMPT, prompt);
-    return ClassificationResultSchema.parse(raw);
+    const raw = await generateJson<Record<string, unknown>>(CLASSIFIER_PROMPT, prompt);
+    return ClassificationResultSchema.parse({
+        ...raw,
+        slug: sanitizeSlug(
+            typeof raw?.slug === "string" ? raw.slug : "",
+            typeof raw?.title === "string" ? raw.title : "legal_document"
+        ),
+    });
 }
 
 /**
@@ -59,10 +73,11 @@ export async function findFreshCachedProfile(slug: string): Promise<{
     profile: RuntimeProfile;
     isStale: boolean;
 } | null> {
+    const cleanSlug = sanitizeSlug(slug, "legal_document");
     const { data, error } = await supabaseAdmin
         .from("document_profiles")
         .select("*")
-        .eq("slug", slug)
+        .eq("slug", cleanSlug)
         .maybeSingle();
 
     if (error || !data) return null;
@@ -71,27 +86,27 @@ export async function findFreshCachedProfile(slug: string): Promise<{
         ? (data.governing_acts as Array<{ act_id?: number | string | null }>)
         : [];
 
-    let isStale = false;
+    let isStale = !data.last_verified_at;
     const actIds = governingActs
         .map((a) => Number(a.act_id))
         .filter((n) => Number.isFinite(n));
 
     if (actIds.length > 0 && data.last_verified_at) {
         const lastVerifiedDate = String(data.last_verified_at).slice(0, 10);
-        const { data: newerEditions } = await supabaseAdmin
+        const { data: newerEditions, error: edErr } = await supabaseAdmin
             .from("editions")
             .select("id")
             .in("act_id", actIds)
             .gt("valid_from", lastVerifiedDate)
             .limit(1);
 
-        if (newerEditions && newerEditions.length > 0) {
+        if (!edErr && newerEditions && newerEditions.length > 0) {
             isStale = true;
         }
     }
 
     const parsed = RuntimeProfileSchema.parse({
-        slug: data.slug,
+        slug: cleanSlug,
         title: data.title,
         doc_family: data.doc_family,
         law_branches: data.law_branches ?? [],

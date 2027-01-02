@@ -55,6 +55,15 @@ export type OrchestratorResult = {
     message: string;
 };
 
+function assertDraftOk(
+    error: { message: string } | null,
+    context: string
+): void {
+    if (error) {
+        throw new Error(`${context}: ${error.message}`);
+    }
+}
+
 /**
  * Єдиний наскрізний Zero-Shot оркестратор.
  * Працює для БУДЬ-ЯКОГО юридичного документа — навіть якщо його ніколи не було в document_profiles.
@@ -104,7 +113,6 @@ export async function runDocumentOrchestrator(
         );
         knownData = parsed.updatedKnown;
         openQuestions = parsed.stillOpen;
-
     } else {
         // 2. Новий запит: класифікація та дослідження вимог документа
         const classification = await classifyDocumentRequest(userMessage);
@@ -124,7 +132,6 @@ export async function runDocumentOrchestrator(
             profile
         );
 
-        // Зберігаємо отримані факти в загальному контексті документа
         knownData = {
             ...knownData,
             ...initialFacts,
@@ -154,7 +161,6 @@ export async function runDocumentOrchestrator(
         draftId = createdDraft.id as string;
     }
 
-
     // 3. Якщо прив'язана справа — спершу досліджуємо її матеріали перед питаннями адвокату
     let availableFiles: Array<{
         file_name: string;
@@ -179,7 +185,7 @@ export async function runDocumentOrchestrator(
     if (missingMandatory && !allowPartialDraft) {
         openQuestions = buildOpenQuestions(profile, knownData, 5);
 
-        await supabaseAdmin
+        const { error: gatheringErr } = await supabaseAdmin
             .from("document_drafts")
             .update({
                 status: "gathering_info",
@@ -189,6 +195,7 @@ export async function runDocumentOrchestrator(
                 attachments_plan: attachmentPlan,
             })
             .eq("id", draftId);
+        assertDraftOk(gatheringErr, "Не вдалося зберегти стан опитування чернетки");
 
         const lines = [
             `Я визначив тип документа: **${profile.title}**${fromCache ? "" : " (вимоги досліджено автономно)"
@@ -216,7 +223,7 @@ export async function runDocumentOrchestrator(
     }
 
     // 6. Генерація структурованого документа
-    await supabaseAdmin
+    const { error: draftStageErr } = await supabaseAdmin
         .from("document_drafts")
         .update({
             status: "validating",
@@ -226,6 +233,7 @@ export async function runDocumentOrchestrator(
             attachments_plan: attachmentPlan,
         })
         .eq("id", draftId);
+    assertDraftOk(draftStageErr, "Не вдалося оновити статус чернетки перед генерацією");
 
     let content = await generateDocumentContent({
         profile,
@@ -261,7 +269,7 @@ export async function runDocumentOrchestrator(
     }
 
     // Записуємо журнал перевірок у document_audit_logs
-    await supabaseAdmin.from("document_audit_logs").insert(
+    const { error: auditErr } = await supabaseAdmin.from("document_audit_logs").insert(
         validation.reports.map((r) => ({
             draft_id: draftId,
             iteration,
@@ -270,6 +278,7 @@ export async function runDocumentOrchestrator(
             passed: r.passed,
         }))
     );
+    assertDraftOk(auditErr, "Не вдалося записати журнал перевірок документа");
 
     // 8. Оформлення DOCX та HTML для друку/PDF
     const effectiveRules = resolveEffectiveFormatting(profile, lawyerStyle);
@@ -288,7 +297,7 @@ export async function runDocumentOrchestrator(
             ? "needs_lawyer_input"
             : "ready";
 
-    await supabaseAdmin
+    const { error: finalDraftErr } = await supabaseAdmin
         .from("document_drafts")
         .update({
             profile_id: profileId,
@@ -299,6 +308,7 @@ export async function runDocumentOrchestrator(
             contradictions,
         })
         .eq("id", draftId);
+    assertDraftOk(finalDraftErr, "Не вдалося зберегти фінальну чернетку документа");
 
     const summaryMsg = [
         `Готово: **${content.title}** (${fromCache ? "профіль із кешу" : "новий документ, досліджено автономно"}).`,

@@ -1,10 +1,13 @@
 import { generateJson, getEmbedding } from "@/lib/llm";
 import { supabaseAdmin } from "@/lib/supabase";
 import { RuntimeProfileSchema, type RuntimeProfile } from "./types";
-import {
-    findFreshCachedProfile,
-    type ClassificationResult,
-} from "./classifier";
+type ClassificationResult = {
+    slug: string;
+    title: string;
+    purpose: string;
+    search_queries: string[];
+    doc_family: string;
+};
 
 type RetrievedNorm = {
     unit_id: number;
@@ -59,27 +62,27 @@ const DISCOVERY_PROMPT = `Ти — Document Discovery Engine системи Your
   - rejection_risks: [{ "issue": "Можлива помилка", "consequence": "Наслідок (відмова / залишення без руху)", "basis": "recommendation" }]
   - uncertainty_notes: ["Чого бракує в базі"]`;
 
-function normalizeProfileJson(raw: any): Record<string, unknown> {
-    const arr = (v: unknown) => (Array.isArray(v) ? v : []);
-    const str = (v: unknown, fallback = "") =>
+function normalizeProfileJson(
+    raw: Record<string, unknown>
+): Record<string, unknown> {
+    const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+    const rec = (v: unknown): Record<string, unknown> =>
+        v && typeof v === "object" && !Array.isArray(v)
+            ? (v as Record<string, unknown>)
+            : {};
+    const str = (v: unknown, fallback = ""): string =>
         typeof v === "string" ? v : v != null ? String(v) : fallback;
-    const basis = (v: unknown, fallback = "recommendation") =>
+    const basis = (v: unknown, fallback = "recommendation"): string =>
         typeof v === "string" && (VALID_BASES as readonly string[]).includes(v)
             ? v
             : fallback;
 
-    const rawFormatting =
-        raw?.formatting_rules &&
-            !Array.isArray(raw.formatting_rules) &&
-            typeof raw.formatting_rules === "object"
-            ? raw.formatting_rules
-            : {};
+    const rawFormatting = rec(raw?.formatting_rules);
+    const rawMargins = rec(rawFormatting.margins_mm);
 
     return {
         ...raw,
-        law_branches: arr(raw?.law_branches)
-            .map((item: unknown) => str(item))
-            .filter(Boolean),
+        law_branches: arr(raw?.law_branches).map((item) => str(item)).filter(Boolean),
         purpose: str(raw?.purpose, "Підготовка юридичного документа"),
         target_authority_type: str(
             raw?.target_authority_type,
@@ -87,134 +90,136 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
         ),
         has_statutory_form: Boolean(raw?.has_statutory_form),
         uncertainty_notes: arr(raw?.uncertainty_notes)
-            .map((item: unknown) => str(item))
+            .map((item) => str(item))
             .filter(Boolean),
-        governing_acts: arr(raw?.governing_acts).map((item: any, i: number) =>
-            typeof item === "string"
-                ? { title: item, relevance: "Основний нормативний акт" }
-                : {
-                    ...item,
-                    title: str(
-                        item?.title || item?.name || item?.act_title || item?.act,
-                        `Нормативний акт ${i + 1}`
-                    ),
-                }
-        ),
-        structure_schema: arr(raw?.structure_schema).map((item: any, i: number) =>
-            typeof item === "string"
-                ? {
+        governing_acts: arr(raw?.governing_acts).map((item, i) => {
+            if (typeof item === "string") {
+                return { title: item, relevance: "Основний нормативний акт" };
+            }
+            const o = rec(item);
+            return {
+                ...o,
+                title: str(
+                    o.title || o.name || o.act_title || o.act,
+                    `Нормативний акт ${i + 1}`
+                ),
+            };
+        }),
+        structure_schema: arr(raw?.structure_schema).map((item, i) => {
+            if (typeof item === "string") {
+                return {
                     key: `section_${i + 1}`,
                     title: item,
                     order: i + 1,
                     required: true,
                     basis: "office_practice",
-                }
-                : {
-                    ...item,
-                    key: str(item?.key || item?.id, `section_${i + 1}`),
-                    title: str(
-                        item?.title || item?.name || item?.heading,
-                        `Розділ ${i + 1}`
-                    ),
-                    order: typeof item?.order === "number" ? item.order : i + 1,
-                    required:
-                        typeof item?.required === "boolean" ? item.required : true,
-                    basis: basis(item?.basis, "office_practice"),
-                }
-        ),
-        requisites_schema: arr(raw?.requisites_schema).map((item: any, i: number) =>
-            typeof item === "string"
-                ? {
+                };
+            }
+            const o = rec(item);
+            return {
+                ...o,
+                key: str(o.key || o.id, `section_${i + 1}`),
+                title: str(o.title || o.name || o.heading, `Розділ ${i + 1}`),
+                order: typeof o.order === "number" ? o.order : i + 1,
+                required: typeof o.required === "boolean" ? o.required : true,
+                basis: basis(o.basis, "office_practice"),
+            };
+        }),
+        requisites_schema: arr(raw?.requisites_schema).map((item, i) => {
+            if (typeof item === "string") {
+                return {
                     key: `req_${i + 1}`,
                     label: item,
                     required: true,
                     basis: "recommendation",
-                }
-                : {
-                    ...item,
-                    key: str(item?.key || item?.id, `req_${i + 1}`),
-                    label: str(
-                        item?.label || item?.title || item?.name,
-                        `Реквізит ${i + 1}`
-                    ),
-                    required:
-                        typeof item?.required === "boolean" ? item.required : true,
-                    basis: basis(item?.basis, "recommendation"),
-                }
-        ),
+                };
+            }
+            const o = rec(item);
+            return {
+                ...o,
+                key: str(o.key || o.id, `req_${i + 1}`),
+                label: str(o.label || o.title || o.name, `Реквізит ${i + 1}`),
+                required: typeof o.required === "boolean" ? o.required : true,
+                basis: basis(o.basis, "recommendation"),
+            };
+        }),
         required_inputs: arr(raw?.required_inputs)
-            .map((item: any, i: number) =>
-                typeof item === "string"
-                    ? {
+            .map((item, i) => {
+                if (typeof item === "string") {
+                    return {
                         key: `input_${i + 1}`,
                         label: item.trim(),
                         criticality: "mandatory",
                         reason: "Необхідно для коректного складання документа",
-                    }
-                    : {
-                        ...item,
-                        key: str(item?.key || item?.id, `input_${i + 1}`),
-                        label: str(
-                            item?.label ||
-                            item?.title ||
-                            item?.name ||
-                            item?.question ||
-                            item?.field ||
-                            item?.description ||
-                            item?.prompt ||
-                            item?.text ||
-                            item?.key,
-                            ""
-                        ).trim(),
-                        criticality: ["mandatory", "conditional", "optional"].includes(
-                            item?.criticality
-                        )
-                            ? item.criticality
-                            : "mandatory",
-                        reason: str(
-                            item?.reason || item?.explanation || item?.why,
-                            "Потрібно для заповнення документа"
-                        ),
-                    }
-            )
-            .filter((item: { label: string }) => item.label.length > 0),
+                    };
+                }
+                const o = rec(item);
+                const crit = str(o.criticality, "mandatory");
+                return {
+                    ...o,
+                    key: str(o.key || o.id, `input_${i + 1}`),
+                    label: str(
+                        o.label ||
+                        o.title ||
+                        o.name ||
+                        o.question ||
+                        o.field ||
+                        o.description ||
+                        o.prompt ||
+                        o.text ||
+                        o.key,
+                        ""
+                    ).trim(),
+                    criticality: ["mandatory", "conditional", "optional"].includes(crit)
+                        ? crit
+                        : "mandatory",
+                    reason: str(
+                        o.reason || o.explanation || o.why,
+                        "Потрібно для заповнення документа"
+                    ),
+                };
+            })
+            .filter((item) => item.label.length > 0),
         attachments_rules: arr(raw?.attachments_rules)
-            .map((item: any) =>
-                typeof item === "string"
-                    ? {
+            .map((item) => {
+                if (typeof item === "string") {
+                    return {
                         title: item.trim(),
                         category: "recommended",
                         basis: "recommendation",
-                    }
-                    : {
-                        ...item,
-                        title: str(
-                            item?.title ||
-                            item?.label ||
-                            item?.name ||
-                            item?.document ||
-                            item?.doc ||
-                            item?.description ||
-                            item?.text,
-                            ""
-                        ).trim(),
-                        category: ["mandatory", "recommended", "conditional"].includes(
-                            item?.category
-                        )
-                            ? item.category
-                            : "recommended",
-                        basis: basis(item?.basis, "recommendation"),
-                    }
-            )
-            .filter((item: { title: string }) => item.title.length > 0),
+                    };
+                }
+                const o = rec(item);
+                const cat = str(o.category, "recommended");
+                return {
+                    ...o,
+                    title: str(
+                        o.title ||
+                        o.label ||
+                        o.name ||
+                        o.document ||
+                        o.doc ||
+                        o.description ||
+                        o.text,
+                        ""
+                    ).trim(),
+                    category: ["mandatory", "recommended", "conditional"].includes(cat)
+                        ? cat
+                        : "recommended",
+                    basis: basis(o.basis, "recommendation"),
+                };
+            })
+            .filter((item) => item.title.length > 0),
         formatting_rules: {
-            page_size: str(rawFormatting.page_size, "A4"),
+            page_size: "A4",
             orientation:
                 rawFormatting.orientation === "landscape" ? "landscape" : "portrait",
-            margins_mm:
-                rawFormatting.margins_mm && typeof rawFormatting.margins_mm === "object"
-                    ? rawFormatting.margins_mm
-                    : { top: 20, right: 15, bottom: 20, left: 30 },
+            margins_mm: {
+                top: typeof rawMargins.top === "number" ? rawMargins.top : 20,
+                right: typeof rawMargins.right === "number" ? rawMargins.right : 15,
+                bottom: typeof rawMargins.bottom === "number" ? rawMargins.bottom : 20,
+                left: typeof rawMargins.left === "number" ? rawMargins.left : 30,
+            },
             font_family: str(rawFormatting.font_family, "Times New Roman"),
             font_size_pt:
                 typeof rawFormatting.font_size_pt === "number"
@@ -228,10 +233,10 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                 typeof rawFormatting.paragraph_indent_cm === "number"
                     ? rawFormatting.paragraph_indent_cm
                     : 1.25,
-            alignment: ["left", "center", "right", "justify"].includes(
-                rawFormatting.alignment
+            alignment: ["left", "center", "justify"].includes(
+                str(rawFormatting.alignment)
             )
-                ? rawFormatting.alignment
+                ? str(rawFormatting.alignment)
                 : "justify",
             page_numbering:
                 typeof rawFormatting.page_numbering === "boolean"
@@ -239,34 +244,31 @@ function normalizeProfileJson(raw: any): Record<string, unknown> {
                     : true,
             basis: basis(rawFormatting.basis, "office_practice"),
         },
-        rejection_risks: arr(raw?.rejection_risks).map((item: any) =>
-            typeof item === "string"
-                ? {
+        rejection_risks: arr(raw?.rejection_risks).map((item) => {
+            if (typeof item === "string") {
+                return {
                     issue: item,
                     consequence: "Можлива відмова або повернення документа",
                     basis: "recommendation",
-                }
-                : {
-                    ...item,
-                    issue: str(
-                        item?.issue || item?.title || item?.risk,
-                        "Формальне порушення"
-                    ),
-                    consequence: str(
-                        item?.consequence || item?.effect,
-                        "Ризик залишення без розгляду"
-                    ),
-                    basis: basis(item?.basis, "recommendation"),
-                }
-        ),
+                };
+            }
+            const o = rec(item);
+            return {
+                ...o,
+                issue: str(
+                    o.issue || o.title || o.risk,
+                    "Формальне порушення"
+                ),
+                consequence: str(
+                    o.consequence || o.effect,
+                    "Ризик залишення без розгляду"
+                ),
+                basis: basis(o.basis, "recommendation"),
+            };
+        }),
     };
 }
 
-/**
- * Повертає RuntimeProfile для будь-якого документа:
- * - бере свіжий кеш із document_profiles, якщо він є й актуальний;
- * - інакше автономно досліджує вимоги через чинну базу законодавства та судової практики.
- */
 export async function resolveRuntimeProfile(
     classification: ClassificationResult,
     targetDate?: string
@@ -275,24 +277,16 @@ export async function resolveRuntimeProfile(
     profile: RuntimeProfile;
     fromCache: boolean;
 }> {
-    const cached = await findFreshCachedProfile(classification.slug);
-    if (cached && !cached.isStale) {
-        return {
-            profileId: cached.profileId,
-            profile: cached.profile,
-            fromCache: true,
-        };
-    }
+    const cached = null;
 
     const effectiveDate = targetDate ?? new Date().toISOString().slice(0, 10);
 
-    // 1. Паралельний пошук у чинному законодавстві за згенерованими запитами
     const uniqueNorms = new Map<number, RetrievedNorm>();
     const queryBatches = await Promise.all(
-        classification.search_queries.slice(0, 3).map(async (q) => {
+        (classification.search_queries ?? []).slice(0, 3).map(async (q) => {
             const embedding = await getEmbedding(q);
             if (embedding.length === 0) return [];
-            const { data } = await supabaseAdmin.rpc("hybrid_legal_search", {
+            const { data, error } = await supabaseAdmin.rpc("hybrid_legal_search", {
                 query_text: q,
                 query_embedding: embedding,
                 target_date: effectiveDate,
@@ -300,6 +294,10 @@ export async function resolveRuntimeProfile(
                 filter_article: null,
                 match_count: 5,
             });
+            if (error) {
+                console.warn("hybrid_legal_search failed in discovery:", error.message);
+                return [];
+            }
             return (data as RetrievedNorm[]) ?? [];
         })
     );
@@ -310,14 +308,13 @@ export async function resolveRuntimeProfile(
         }
     }
 
-    // 2. Пошук релевантних правових позицій ВС/КСУ/ЄСПЛ
     let courtPositions: RetrievedCourtPos[] = [];
     try {
         const courtEmb = await getEmbedding(
             `${classification.title} ${classification.purpose}`
         );
         if (courtEmb.length > 0) {
-            const { data: courtData } = await supabaseAdmin.rpc(
+            const { data: courtData, error: courtErr } = await supabaseAdmin.rpc(
                 "search_court_positions",
                 {
                     query_text: classification.title,
@@ -327,7 +324,9 @@ export async function resolveRuntimeProfile(
                     match_count: 4,
                 }
             );
-            courtPositions = (courtData as RetrievedCourtPos[]) ?? [];
+            if (!courtErr) {
+                courtPositions = (courtData as RetrievedCourtPos[]) ?? [];
+            }
         }
     } catch {
         courtPositions = [];
@@ -383,16 +382,12 @@ ${courtBlock}
     });
 
     return {
-        profileId: cached?.profileId ?? null,
+        profileId: null,
         profile,
         fromCache: false,
     };
 }
 
-/**
- * Опціонально кешує успішно перевірений RuntimeProfile у document_profiles,
- * щоб наступного разу не робити дослідження з нуля.
- */
 export async function cacheDiscoveredProfile(
     profile: RuntimeProfile
 ): Promise<string | null> {
@@ -414,7 +409,10 @@ export async function cacheDiscoveredProfile(
                 attachments_rules: profile.attachments_rules,
                 formatting_rules: profile.formatting_rules,
                 rejection_risks: profile.rejection_risks,
-                verification_status: "auto_discovered",
+                verification_status:
+                    profile.governing_acts.length > 0
+                        ? "auto_discovered"
+                        : "unverified_draft",
                 last_verified_at: new Date().toISOString(),
             },
             { onConflict: "slug" }

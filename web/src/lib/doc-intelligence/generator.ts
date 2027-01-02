@@ -37,6 +37,19 @@ const GENERATOR_PROMPT = `Ти — Document Generator системи Your Eye (�
 3. ЗАКОН ЗАВЖДИ МАЄ ПРІОРИТЕТ НАД ШАБЛОНОМ: якщо передано <LAWYER_STYLE>, використовуй манеру викладу, звороти й тон адвоката, але ніколи не копіюй помилкові чи застарілі норми.
 4. Пиши точною, професійною українською юридичною мовою, без води, русизмів та розмовних зворотів.
 5. У "attachments_list" включай ТІЛЬКИ конкретні, реально названі документи з <ATTACHMENT_PLAN> (наприклад: копія свідоцтва про право на заняття адвокатською діяльністю, ордер, копія паспорта тощо). Категорично ЗАБОРОНЕНО додавати порожні рядки-заглушки на кшталт "Додаток 3: [ЗАПОВНИТИ: Опис додатку 3]" або "Додаток 4".`;
+
+function sanitizeAttachmentsList(items: string[]): string[] {
+    return items
+        .map((item) => item.trim())
+        .filter((item) => {
+            if (!item) return false;
+            const isPlaceholderAttachment =
+                /^(додаток\s*\d+\s*:?\s*)?\[заповнити[^\]]*\]$/i.test(item) ||
+                /^додаток\s*\d+\s*:\s*\[заповнити/i.test(item);
+            return !isPlaceholderAttachment;
+        });
+}
+
 function findRemainingPlaceholders(content: DocumentContent): string[] {
     const allText = [
         ...content.header_lines,
@@ -80,11 +93,19 @@ export async function generateDocumentContent(params: {
 
     const raw = await generateJson<unknown>(GENERATOR_PROMPT, userPrompt);
     const parsed = DocumentContentSchema.parse(raw);
-
-    // Детерміновано дозбируємо всі фактично наявні маркери [ЗАПОВНИТИ...]
-    const detectedPlaceholders = findRemainingPlaceholders(parsed);
-    return {
+    const cleanedAttachments = sanitizeAttachmentsList(parsed.attachments_list);
+    const normalized: DocumentContent = {
         ...parsed,
+        attachments_list: cleanedAttachments,
+        signature_block: {
+            ...parsed.signature_block,
+            role_label: parsed.signature_block.role_label?.trim() || "Адвокат",
+        },
+    };
+
+    const detectedPlaceholders = findRemainingPlaceholders(normalized);
+    return {
+        ...normalized,
         placeholders_remaining: detectedPlaceholders,
     };
 }

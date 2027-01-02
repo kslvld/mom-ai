@@ -30,6 +30,9 @@ import {
   FileText,
   Download,
   Printer,
+  AlertTriangle,
+  Globe,
+  BookTemplate,
 } from "lucide-react";
 
 type Citation = {
@@ -47,6 +50,21 @@ type CourtCitation = {
   title: string;
   status: string;
   source_url: string | null;
+};
+
+type ExternalSource = {
+  url: string;
+  title: string;
+};
+
+type CriticalReviewUI = {
+  counterSearchStatus?: string;
+  uncertaintyNotes?: string[];
+};
+
+type ContradictionReportUI = {
+  hasContradictions?: boolean;
+  contradictions?: Array<{ summary: string }>;
 };
 
 type ToolTraceItem = {
@@ -102,8 +120,12 @@ type Message = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  attachments?: Array<{ fileName?: string; mimeType?: string }>;
   citations?: Citation[];
   courtCitations?: CourtCitation[];
+  externalSources?: ExternalSource[];
+  criticalReview?: CriticalReviewUI | null;
+  contradictionReport?: ContradictionReportUI | null;
   toolTrace?: ToolTraceItem[];
   usedFallback?: boolean;
   docResult?: DocumentPayloadUI;
@@ -170,7 +192,27 @@ type NewsItem = {
   is_read: boolean;
 };
 
-type ViewTab = "chat" | "cases" | "calendar" | "news";
+type SyncRunInfo = {
+  id: string;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  summary: string | null;
+};
+
+type CaseContradictionItem = {
+  id: string;
+  topic: string;
+  severity: string;
+  summary: string;
+  source_a: string | null;
+  value_a: string | null;
+  source_b: string | null;
+  value_b: string | null;
+  review_status: "pending" | "confirmed" | "rejected";
+};
+
+type ViewTab = "chat" | "cases" | "calendar" | "news" | "templates";
 
 const TOOL_LABELS: Record<string, string> = {
   search_legislation: "Пошук норм у базі",
@@ -178,6 +220,7 @@ const TOOL_LABELS: Record<string, string> = {
   search_court_practice: "Пошук судової практики",
   search_case_files: "Читання файлів справи",
   update_case_memory: "Оновлення пам'яті справи",
+  fetch_external_official_source: "Перевірка офіційного джерела",
 };
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -186,6 +229,13 @@ const CATEGORY_LABELS: Record<string, string> = {
   military: "Військове",
   general: "Загальне",
 };
+
+const STARTER_DOC_PROMPTS = [
+  "Позовна заява про розірвання договору та стягнення заборгованості",
+  "Адвокатський запит до ТЦК та СП щодо проходження служби",
+  "Клопотання про долучення доказів та витребування документів",
+  "Відзив на позовну заяву з запереченням щодо позовної давності",
+];
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -259,8 +309,10 @@ export default function YourEyePage() {
   const [selectedCase, setSelectedCase] = useState<CaseRow | null>(null);
   const [caseFiles, setCaseFiles] = useState<CaseFileRow[]>([]);
   const [caseTimeline, setCaseTimeline] = useState<TimelineRow[]>([]);
+  const [caseContradictions, setCaseContradictions] = useState<CaseContradictionItem[]>([]);
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseCategory, setNewCaseCategory] = useState("criminal");
+  const [newCaseDate, setNewCaseDate] = useState("");
   const [uploadProgress, setUploadProgress] = useState<{
     done: number;
     total: number;
@@ -275,6 +327,7 @@ export default function YourEyePage() {
 
   // Новини
   const [news, setNews] = useState<NewsItem[]>([]);
+  const [lastSyncRun, setLastSyncRun] = useState<SyncRunInfo | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -373,6 +426,30 @@ export default function YourEyePage() {
       setSelectedCase(data.case);
       setCaseFiles(data.files ?? []);
       setCaseTimeline(data.timeline ?? []);
+      setCaseContradictions(data.contradictions ?? []);
+    }
+  };
+
+  const updateContradictionStatus = async (
+    contradictionId: string,
+    reviewStatus: "confirmed" | "rejected"
+  ) => {
+    if (!selectedCase) return;
+    const res = await fetch("/api/cases", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        caseId: selectedCase.id,
+        contradictionId,
+        reviewStatus,
+      }),
+    });
+    if (res.ok) {
+      setCaseContradictions((prev) =>
+        prev.map((item) =>
+          item.id === contradictionId ? { ...item, review_status: reviewStatus } : item
+        )
+      );
     }
   };
 
@@ -390,7 +467,10 @@ export default function YourEyePage() {
     try {
       const res = await fetch("/api/news");
       const data = await res.json();
-      if (res.ok && Array.isArray(data.news)) setNews(data.news);
+      if (res.ok) {
+        if (Array.isArray(data.news)) setNews(data.news);
+        setLastSyncRun(data.lastSyncRun ?? null);
+      }
     } catch {
       // порожня таблиця
     }
@@ -423,9 +503,16 @@ export default function YourEyePage() {
         setMessages(
           data.messages.map((m: Message) => ({
             id: m.id,
-            role: m.role,
+            role: m.role === "assistant" ? "assistant" : "user",
             content: m.content,
+            attachments: m.attachments ?? [],
             citations: m.citations ?? [],
+            courtCitations: m.courtCitations ?? [],
+            externalSources: m.externalSources ?? [],
+            criticalReview: m.criticalReview ?? null,
+            contradictionReport: m.contradictionReport ?? null,
+            toolTrace: m.toolTrace ?? [],
+            usedFallback: Boolean(m.usedFallback),
           }))
         );
       }
@@ -538,7 +625,15 @@ export default function YourEyePage() {
 
     setMessages((prev) => [
       ...prev,
-      { id: Date.now().toString(), role: "user", content: displayText },
+      {
+        id: Date.now().toString(),
+        role: "user",
+        content: displayText,
+        attachments: outgoingAttachments.map((a) => ({
+          fileName: a.fileName,
+          mimeType: a.mimeType,
+        })),
+      },
     ]);
     setInput("");
     setAttachments([]);
@@ -636,6 +731,9 @@ export default function YourEyePage() {
           content: data.answer,
           citations: data.citations ?? [],
           courtCitations: data.courtCitations ?? [],
+          externalSources: data.externalSources ?? [],
+          criticalReview: data.criticalReview ?? null,
+          contradictionReport: data.contradictionReport ?? null,
           toolTrace: data.toolTrace ?? [],
           usedFallback: Boolean(data.usedFallback),
         },
@@ -665,11 +763,13 @@ export default function YourEyePage() {
       body: JSON.stringify({
         title: newCaseTitle.trim(),
         category: newCaseCategory,
+        incident_date: newCaseDate || null,
       }),
     });
     const data = await res.json();
     if (res.ok && data.case) {
       setNewCaseTitle("");
+      setNewCaseDate("");
       await loadCases();
       await loadCaseDetails(data.case.id);
     }
@@ -755,6 +855,40 @@ export default function YourEyePage() {
 
   const unreadNewsCount = news.filter((n) => !n.is_read).length;
 
+  const navItems: Array<{
+    id: ViewTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }> = [
+      {
+        id: "chat",
+        label: "Чати",
+        icon: <MessageSquare className="w-4 h-4" />,
+      },
+      {
+        id: "cases",
+        label: "Справи",
+        icon: <FolderOpen className="w-4 h-4" />,
+      },
+      {
+        id: "calendar",
+        label: "Календар",
+        icon: <Calendar className="w-4 h-4" />,
+      },
+      {
+        id: "news",
+        label: "Новини",
+        icon: <Newspaper className="w-4 h-4" />,
+        badge: unreadNewsCount > 0 ? unreadNewsCount : undefined,
+      },
+      {
+        id: "templates",
+        label: "Шаблони",
+        icon: <BookTemplate className="w-4 h-4" />,
+      },
+    ];
+
   return (
     <div className="flex h-screen w-full bg-[#131314] text-[#e3e3e3] overflow-hidden font-sans">
       {/* Ліва панель */}
@@ -774,13 +908,13 @@ export default function YourEyePage() {
             </button>
           </div>
 
-          <div className="space-y-1.5 mb-4">
+          <div className="space-y-1.5 mb-3">
             <button
               onClick={() => {
                 setActiveTab("cases");
                 loadCases();
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 text-sm font-medium transition"
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 text-sm font-medium transition"
             >
               <FolderPlus className="w-4 h-4" />
               <span>+ Справа</span>
@@ -788,48 +922,40 @@ export default function YourEyePage() {
 
             <button
               onClick={() => startNewChat(null, null)}
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-white/10 text-sm transition"
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-white/10 text-sm transition"
             >
               <Plus className="w-4 h-4 text-gray-300" />
               <span>Новий чат</span>
             </button>
           </div>
 
-          <nav className="space-y-1 mb-4 pb-4 border-b border-white/10">
-            <button
-              onClick={() => {
-                setActiveTab("calendar");
-                loadCalendar();
-              }}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition ${activeTab === "calendar"
-                ? "bg-white/10 text-white"
-                : "text-gray-300 hover:bg-white/5"
-                }`}
-            >
-              <Calendar className="w-4 h-4" />
-              <span>Календар</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab("news");
-                loadNews();
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition ${activeTab === "news"
-                ? "bg-white/10 text-white"
-                : "text-gray-300 hover:bg-white/5"
-                }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <Newspaper className="w-4 h-4" />
-                <span>Новини</span>
-              </span>
-              {unreadNewsCount > 0 && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500 text-white">
-                  {unreadNewsCount}
+          <nav className="space-y-1 mb-4 pb-3 border-b border-white/10">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setActiveTab(item.id);
+                  if (item.id === "cases") loadCases();
+                  if (item.id === "calendar") loadCalendar();
+                  if (item.id === "news") loadNews();
+                  if (item.id === "templates") loadDocDrafts();
+                }}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition ${activeTab === item.id
+                    ? "bg-white/10 text-white font-medium"
+                    : "text-gray-300 hover:bg-white/5"
+                  }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {item.icon}
+                  <span>{item.label}</span>
                 </span>
-              )}
-            </button>
+                {item.badge !== undefined && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500 text-white">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            ))}
           </nav>
 
           <div className="flex-1 overflow-y-auto space-y-1">
@@ -846,8 +972,8 @@ export default function YourEyePage() {
                   key={c.id}
                   onClick={() => openChat(c)}
                   className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer transition ${currentChatId === c.id && activeTab === "chat"
-                    ? "bg-white/10 text-white"
-                    : "text-gray-300 hover:bg-white/5"
+                      ? "bg-white/10 text-white"
+                      : "text-gray-300 hover:bg-white/5"
                     }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -878,8 +1004,8 @@ export default function YourEyePage() {
                   key={d.id}
                   onClick={() => openDocDraft(d.id)}
                   className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer transition ${activeDraftId === d.id
-                    ? "bg-blue-600/20 text-blue-200"
-                    : "text-gray-300 hover:bg-white/5"
+                      ? "bg-blue-600/20 text-blue-200"
+                      : "text-gray-300 hover:bg-white/5"
                     }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -922,6 +1048,7 @@ export default function YourEyePage() {
               {activeTab === "cases" && "Справи (50+ файлів)"}
               {activeTab === "calendar" && "Календар засідань і строків"}
               {activeTab === "news" && "Новини законодавства"}
+              {activeTab === "templates" && "Шаблони та чернетки документів"}
             </span>
           </div>
           <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shrink-0">
@@ -956,8 +1083,8 @@ export default function YourEyePage() {
                   <div
                     key={m.id}
                     className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${m.role === "user"
-                      ? "bg-[#2a2b2e] text-white max-w-[85%] ml-auto"
-                      : "bg-transparent text-[#e3e3e3] w-full max-w-full px-0"
+                        ? "bg-[#2a2b2e] text-white max-w-[85%] ml-auto"
+                        : "bg-transparent text-[#e3e3e3] w-full max-w-full px-0"
                       }`}
                   >
                     {m.toolTrace && m.toolTrace.length > 0 && (
@@ -980,7 +1107,21 @@ export default function YourEyePage() {
                     )}
 
                     {m.role === "user" ? (
-                      <div className="whitespace-pre-wrap">{m.content}</div>
+                      <div className="space-y-2">
+                        <div className="whitespace-pre-wrap">{m.content}</div>
+                        {m.attachments && m.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {m.attachments.map((att, idx) => (
+                              <span
+                                key={idx}
+                                className="text-[11px] px-2 py-0.5 rounded bg-white/10 text-gray-200"
+                              >
+                                {att.fileName || "вкладення"}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div className="space-y-3 text-[15px] leading-7 text-[#e3e3e3]">
                         <ReactMarkdown
@@ -1034,9 +1175,7 @@ export default function YourEyePage() {
                             li: ({ ...props }) => (
                               <li className="pl-1 leading-7" {...props} />
                             ),
-                            hr: () => (
-                              <hr className="my-5 border-white/10" />
-                            ),
+                            hr: () => <hr className="my-5 border-white/10" />,
                             blockquote: ({ ...props }) => (
                               <blockquote
                                 className="border-l-2 border-blue-400/60 pl-4 py-1 my-3 text-gray-300 bg-white/5 rounded-r-lg"
@@ -1126,52 +1265,120 @@ export default function YourEyePage() {
                       </div>
                     )}
 
-                    {m.docResult &&
-                      (m.docResult.docxBase64 ||
-                        m.docResult.printHtml ||
-                        m.docResult.status === "ready" ||
-                        m.docResult.status === "needs_lawyer_input") && (
-                        <div className="mt-3 flex flex-wrap gap-2">
-                          {m.docResult.docxBase64 ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                downloadDocxFromBase64(
-                                  m.docResult!.docxBase64!,
-                                  `${m.docResult!.profileSlug || "document"}.docx`
-                                )
-                              }
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
+                    {m.externalSources && m.externalSources.length > 0 && (
+                      <div className="mt-3">
+                        <p className="text-xs font-medium text-gray-400 mb-2">
+                          Офіційні джерела (перевірено):
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {m.externalSources.map((s, idx) => (
+                            <a
+                              key={idx}
+                              href={s.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-[#1e1f20] hover:bg-white/10 border border-emerald-500/20 text-emerald-300 transition"
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Завантажити .docx</span>
-                            </button>
-                          ) : (
-                            (m.docResult.status === "ready" ||
-                              m.docResult.status === "needs_lawyer_input") && (
-                              <a
-                                href={`/api/documents?draftId=${m.docResult.draftId}&format=docx`}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                <span>Завантажити .docx</span>
-                              </a>
+                              <Globe className="w-3 h-3" />
+                              <span className="truncate max-w-[260px]">
+                                {s.title}
+                              </span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {m.role === "assistant" &&
+                      ((m.criticalReview?.uncertaintyNotes?.length ?? 0) > 0 ||
+                        (m.contradictionReport?.contradictions?.length ?? 0) >
+                        0) && (
+                        <div className="mt-3 rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-amber-200 space-y-1">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>Аудит і зауваження до відповіді</span>
+                          </div>
+                          {m.criticalReview?.uncertaintyNotes?.map((note, idx) => (
+                            <div key={`cr-${idx}`}>{note}</div>
+                          ))}
+                          {m.contradictionReport?.contradictions?.map(
+                            (item, idx) => (
+                              <div key={`ctr-${idx}`}>{item.summary}</div>
                             )
-                          )}
-                          {m.docResult.printHtml && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openPrintPdf(m.docResult!.printHtml!)
-                              }
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              <span>PDF / Друк</span>
-                            </button>
                           )}
                         </div>
                       )}
+
+                    {m.docResult && (
+                      <div className="mt-3 space-y-2.5">
+                        {(m.docResult.contradictions?.length ||
+                          m.docResult.needsLawyerAttention?.length) && (
+                            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-amber-200 space-y-1">
+                              <div className="flex items-center gap-1.5 font-semibold">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                <span>Потребує уваги адвоката</span>
+                              </div>
+                              {m.docResult.contradictions?.map((c, idx) => (
+                                <div key={`c-${idx}`}>
+                                  Суперечність ({c.topic}): {c.source_a} «{c.value_a}»
+                                  vs {c.source_b} «{c.value_b}».
+                                </div>
+                              ))}
+                              {m.docResult.needsLawyerAttention?.map((n, idx) => (
+                                <div key={`n-${idx}`}>{n.reason}</div>
+                              ))}
+                            </div>
+                          )}
+
+                        {(m.docResult.docxBase64 ||
+                          m.docResult.printHtml ||
+                          m.docResult.status === "ready" ||
+                          m.docResult.status === "needs_lawyer_input") && (
+                            <div className="flex flex-wrap gap-2">
+                              {m.docResult.docxBase64 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadDocxFromBase64(
+                                      m.docResult!.docxBase64!,
+                                      `${m.docResult!.profileSlug || "document"}.docx`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Завантажити .docx</span>
+                                </button>
+                              ) : (
+                                (m.docResult.status === "ready" ||
+                                  m.docResult.status ===
+                                  "needs_lawyer_input") && (
+                                  <a
+                                    href={`/api/documents?draftId=${m.docResult.draftId}&format=docx`}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>Завантажити .docx</span>
+                                  </a>
+                                )
+                              )}
+                              {m.docResult.printHtml && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openPrintPdf(m.docResult!.printHtml!)
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  <span>PDF / Друк</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    )}
                   </div>
                 ))}
 
@@ -1290,8 +1497,8 @@ export default function YourEyePage() {
                           : "Записати голос (Groq Whisper)"
                       }
                       className={`p-2 rounded-full transition ${recording
-                        ? "bg-red-500/20 text-red-400 animate-pulse"
-                        : "hover:bg-white/10 hover:text-white"
+                          ? "bg-red-500/20 text-red-400 animate-pulse"
+                          : "hover:bg-white/10 hover:text-white"
                         }`}
                     >
                       {transcribing ? (
@@ -1310,8 +1517,8 @@ export default function YourEyePage() {
                       }}
                       title="Увімкнути універсальний режим створення юридичного документа"
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium transition ${docMode
-                        ? "bg-blue-600 text-white"
-                        : "hover:bg-white/10 text-gray-300"
+                          ? "bg-blue-600 text-white"
+                          : "hover:bg-white/10 text-gray-300"
                         }`}
                     >
                       <FileText className="w-3.5 h-3.5" />
@@ -1364,6 +1571,12 @@ export default function YourEyePage() {
                     <option value="military">Військове право</option>
                     <option value="general">Інше / змішане</option>
                   </select>
+                  <input
+                    type="date"
+                    value={newCaseDate}
+                    onChange={(e) => setNewCaseDate(e.target.value)}
+                    className="w-full bg-[#131314] border border-white/10 rounded-lg px-3 py-2 text-sm text-white outline-none"
+                  />
                   <button
                     type="submit"
                     className="w-full bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium py-2 rounded-lg transition"
@@ -1378,8 +1591,8 @@ export default function YourEyePage() {
                       key={c.id}
                       onClick={() => loadCaseDetails(c.id)}
                       className={`p-3 rounded-xl border cursor-pointer transition ${selectedCase?.id === c.id
-                        ? "bg-blue-600/15 border-blue-500/40"
-                        : "bg-[#1e1f20] border-white/10 hover:bg-white/5"
+                          ? "bg-blue-600/15 border-blue-500/40"
+                          : "bg-[#1e1f20] border-white/10 hover:bg-white/5"
                         }`}
                     >
                       <div className="flex items-center gap-2 text-sm font-medium text-white">
@@ -1527,6 +1740,65 @@ export default function YourEyePage() {
                         </div>
                       </div>
                     )}
+
+                    <div className="space-y-2 pt-3 border-t border-white/10">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+                        Суперечності у справі ({caseContradictions.length})
+                      </h3>
+                      {caseContradictions.length === 0 ? (
+                        <p className="text-xs text-gray-500">
+                          Суперечностей не виявлено.
+                        </p>
+                      ) : (
+                        <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                          {caseContradictions.map((item) => (
+                            <div
+                              key={item.id}
+                              className="p-3 rounded-xl bg-[#131314] border border-amber-500/20 space-y-2 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-amber-200">
+                                  {item.topic} • {item.severity}
+                                </span>
+                                <span className="text-[11px] px-2 py-0.5 rounded bg-white/5 text-gray-300">
+                                  {item.review_status === "confirmed"
+                                    ? "Підтверджено"
+                                    : item.review_status === "rejected"
+                                      ? "Відхилено"
+                                      : "Очікує перевірки"}
+                                </span>
+                              </div>
+                              <p className="text-gray-300">{item.summary}</p>
+                              {(item.source_a || item.source_b) && (
+                                <div className="text-[11px] text-gray-400">
+                                  {item.source_a}: «{item.value_a}» vs {item.source_b}: «{item.value_b}»
+                                </div>
+                              )}
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateContradictionStatus(item.id, "confirmed")
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 font-medium transition"
+                                >
+                                  Підтвердити
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateContradictionStatus(item.id, "rejected")
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-red-600/20 hover:bg-red-600/35 text-red-200 font-medium transition"
+                                >
+                                  Відхилити
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
               </div>
@@ -1610,6 +1882,21 @@ export default function YourEyePage() {
         {activeTab === "news" && (
           <div className="flex-1 overflow-y-auto p-6">
             <div className="max-w-3xl mx-auto space-y-3">
+              <div className="p-3 rounded-xl bg-[#1e1f20] border border-white/10 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span className="text-gray-300">
+                  Остання синхронізація (`sync_runs`):{" "}
+                  <strong className="text-white">
+                    {lastSyncRun?.status ?? "немає даних"}
+                  </strong>
+                  {lastSyncRun?.summary ? ` — ${lastSyncRun.summary}` : ""}
+                </span>
+                <span className="text-gray-500">
+                  {lastSyncRun?.started_at
+                    ? new Date(lastSyncRun.started_at).toLocaleString("uk-UA")
+                    : "—"}
+                </span>
+              </div>
+
               {news.length === 0 ? (
                 <div className="text-center py-16 space-y-2">
                   <p className="text-sm text-gray-400">
@@ -1622,8 +1909,8 @@ export default function YourEyePage() {
                   <div
                     key={n.id}
                     className={`p-4 rounded-xl border transition ${n.is_read
-                      ? "bg-[#1e1f20]/60 border-white/5"
-                      : "bg-[#1e1f20] border-blue-500/30"
+                        ? "bg-[#1e1f20]/60 border-white/5"
+                        : "bg-[#1e1f20] border-blue-500/30"
                       }`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -1662,6 +1949,90 @@ export default function YourEyePage() {
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        )}
+
+        {/* ВКЛАДКА: ШАБЛОНИ ТА ЧЕРНЕТКИ */}
+        {activeTab === "templates" && (
+          <div className="flex-1 overflow-y-auto p-6">
+            <div className="max-w-4xl mx-auto space-y-6">
+              <div className="bg-[#1e1f20] border border-white/10 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-white">
+                      Швидкий старт юридичного документа
+                    </h2>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      Система сама визначить вимоги та підтягне норми — каталогом
+                      шаблонів не обмежена.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDocMode(true);
+                      setActiveDraftId(null);
+                      setActiveTab("chat");
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition"
+                  >
+                    Відкрити режим «Документ»
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {STARTER_DOC_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => {
+                        setDocMode(true);
+                        setActiveDraftId(null);
+                        setInput(prompt);
+                        setActiveTab("chat");
+                      }}
+                      className="text-left p-3 rounded-xl bg-[#131314] hover:bg-white/5 border border-white/10 text-xs text-gray-200 transition"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-[#1e1f20] border border-white/10 rounded-2xl p-5 space-y-3">
+                <h3 className="text-sm font-semibold text-white">
+                  Збережені чернетки та готові документи ({docDrafts.length})
+                </h3>
+                {docDrafts.length === 0 ? (
+                  <p className="text-xs text-gray-500">
+                    Чернеток ще немає. Запусти створення документа в чаті.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {docDrafts.map((d) => (
+                      <div
+                        key={d.id}
+                        onClick={() => openDocDraft(d.id)}
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#131314] hover:bg-white/5 border border-white/5 cursor-pointer transition"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-white truncate">
+                            {d.runtime_profile?.title || "Чернетка документа"}
+                          </div>
+                          <div className="text-[11px] text-gray-400">
+                            Статус: {d.status} •{" "}
+                            {new Date(d.updated_at).toLocaleString("uk-UA")}
+                          </div>
+                        </div>
+                        <span className="text-xs text-blue-400 shrink-0">
+                          Відкрити
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}
